@@ -37,3 +37,15 @@ python3 tools/compare_runs.py results.csv
 ```
 
 脚本以每对测量的首轮为基准，复算输出吞吐变化、整轮墙时差和目标差。需要 Python 3 标准库。
+
+## 关缓存与版本选择
+
+关缓存时，两种长度的并行拓扑可保持相同，启动配置仍需分别照顾长 Prefill。用 64K 配置共跑两档实测为 **317.60／193.46 tok/s**，比独立最好值分别低约 **4.75%／0.74%**。32K 的优化优先减少 Prefill 尾块对已调度 Decode 的阻塞，64K 优先处理更长查询的稀疏注意力与 KV 布局。热缓存的算子选择不能直接外推到关缓存。
+
+比较软件版本时，至少固定权重、并行方式、DSpark、公开压测输入、缓存契约与计分前预热状态。一次请求在设备端没有输出时，结合八卡设备 trace 和主机入队时间判断在等编译、前序计算还是集合通信。单看不同机器上的总吞吐，无法归因到 CPU 架构。
+
+## 相关代码
+
+- [Ascend 910B 启动和验证工具](https://github.com/xiemingda-1002/deepseek-v4-flash-ascend-deploy)
+- [vllm-plugin-FL 个人仓](https://github.com/xiemingda-1002/vllm-plugin-FL)
+- [vllm-ascend 个人仓](https://github.com/xiemingda-1002/vllm-ascend)
