@@ -1,0 +1,38 @@
+{
+  "alias_prefill_rows": [
+    4259,
+    4267
+  ],
+  "native_g4_rows": [
+    8355,
+    8363
+  ],
+  "qli_mode": 1,
+  "qli_prewarms_by_shape": {
+    "4259": {
+      "0": 84,
+      "1": 84,
+      "2": 84,
+      "3": 84,
+      "4": 84,
+      "5": 84,
+      "6": 84,
+      "7": 84
+    },
+    "4267": {
+      "0": 504,
+      "1": 504,
+      "2": 504,
+      "3": 504,
+      "4": 504,
+      "5": 504,
+      "6": 504,
+      "7": 504
+    }
+  },
+  "qli_prior_sha256": {
+    "prewarm-counts.json": "f0efb49e6afed3619078791ffdf5745b62b6f197a5d862b72face016cc729fef",
+    "result.json": "9c1ae3ef572189b70fb8a164781cc9164c88270349e3e931e5f15cafb3fb5e09",
+    "shadow.json": "92bd03422920ca64d4ec29e3f58871f009dd4ca7cd9cf3c070d76c5f89733177"
+  }
+}

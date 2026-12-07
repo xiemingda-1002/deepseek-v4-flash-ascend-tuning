@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Verify the final native service entrypoint before adding the diagnostic."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+kit = Path("/xmd-c4-kit")
+prefix = "PREFIX_SERVICE_EXEC_JSON "
+reference = Path("/xmd-c4-census-startup.log").read_text(errors="replace")
+launch, = [json.loads(line[len(prefix):]) for line in reference.splitlines() if line.startswith(prefix)]
+argv = sys.argv[1:]
+current = {key: os.getenv(key) for key in launch["env"]}
+if (argv != launch["argv"] or current != launch["env"]
+        or "--enable-prefix-caching" not in argv
+        or argv[argv.index("--num-gpu-blocks-override") + 1] != "37428"
+        or current["VLLM_ASCEND_ENABLE_FLASHCOMM1"] != "0"
+        or os.getenv("DSV4_EXPERIMENT_HOT_SHARED_QLI") != "1"
+        or os.getenv("HCCL_BUFFSIZE") != "1024"):
+    raise ValueError("shared native census launch arguments or environment changed")
+sys.path.insert(0, str(kit))
+from config import PAGES
+from release import install_authorization
+
+mode = os.environ["XMD_HOT64_G4_ALL_LAYER_MODE"]
+if mode not in ("off", "shadow", "active"):
+    raise ValueError("invalid warm64 active setup mode")
+if mode == "active":
+    install_authorization(kit)
+if mode != "off":
+    subprocess.run([sys.executable, "-B", str(kit / "install.py"), "/vllm-workspace/vllm-ascend"], check=True)
+argv[argv.index("--num-gpu-blocks-override") + 1] = str(PAGES)
+print("HOT64_G4_PORT_CONFIG " + json.dumps(dict(argv=argv, env=current, mode=mode, qli_mode=1)), flush=True)
+if os.getenv("XMD_C4_INSTALL_ONLY") == "1":
+    print("HOT64_G4_PORT_PREFLIGHT_PASS", flush=True)
+    raise SystemExit(0)
+path = os.environ["XMD_C4_REAL_CLI"]
+os.execv(path, [path, *argv])

@@ -1,0 +1,195 @@
+diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
+--- a/vllm_ascend/attention/dsa_v1.py
++++ b/vllm_ascend/attention/dsa_v1.py
+@@ -19,6 +19,7 @@
+ )
+ from vllm.v1.kv_cache_interface import AttentionSpec
+ 
++from vllm_ascend.models.deepseek_v4 import c4_chain_metadata
+ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+ from vllm_ascend.attention.attention_v1 import AscendAttentionState
+@@ -503,6 +504,7 @@
+     dspark_swa_topk_lengths: torch.Tensor | None = None
+     use_sparse_flash_mla_for_draft: bool = False
+     vision_swa_indices: torch.Tensor | None = None
++    xmd_c4_chain: c4_chain_metadata.C4ChainRequest | None = None
+ 
+ 
+ @dataclass
+@@ -1453,6 +1455,8 @@
+             )
+             metadata_cache["req_preamble"] = preamble
+         max_seqlen_q, max_seqlen_kv = preamble
++        if c4_chain_metadata.ENABLED and self.compressor_ratio in (1, 4):
++            c4_chain_metadata.attach(self, common_attn_metadata, req, max_seqlen_kv, full_graph_mode)
+         return max_seqlen_q, max_seqlen_kv
+ 
+     def _build_start_positions(self, req: AscendDSAReqMetadata) -> torch.Tensor:
+diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
+--- a/vllm_ascend/worker/v2/attn_utils.py
++++ b/vllm_ascend/worker/v2/attn_utils.py
+@@ -68,6 +68,7 @@
+ from vllm_ascend.attention.attention_v1 import AscendAttentionState
+ from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
+ from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
++from vllm_ascend.models.deepseek_v4 import c4_chain_metadata
+ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+ from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+ from vllm_ascend.attention.utils import (
+@@ -517,6 +518,8 @@
+     attn_metadata: dict[str, Any] = {}
+     # Share request-level DSA metadata across cache groups in one execution.
+     common_ratio_to_sas_metadata: dict[Any, Any] = {}
++    if c4_chain_metadata.ENABLED and not (full_graph_mode or for_cudagraph_capture or offload_dummy):
++        common_ratio_to_sas_metadata[c4_chain_metadata.LIVE_BATCH] = True
+     common_v41_batch_metadata: dict[str, Any] = {}
+     kv_cache_groups = kv_cache_config.kv_cache_groups
+     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
+diff --git a/vllm_ascend/models/deepseek_v4/c4_chain_metadata.py b/vllm_ascend/models/deepseek_v4/c4_chain_metadata.py
+new file mode 100644
+--- /dev/null
++++ b/vllm_ascend/models/deepseek_v4/c4_chain_metadata.py
+@@ -0,0 +1,142 @@
++"""Batch-scoped C4 row-stripe geometry and native 910B QLI/SAS tilings."""
++from bisect import bisect_left, bisect_right
++from dataclasses import dataclass
++import os
++
++import torch
++
++ENABLED = os.getenv("XMD_C4_LAYER2_REPLACE") == "1"
++LIVE_BATCH = "xmd_c4_chain_live_batch"
++_BATCH = "xmd_c4_chain_batch"
++
++
++@dataclass(frozen=True)
++class C4Stripe:
++    first: int
++    stop: int
++    width: int
++    requests: slice
++    right_trim: int
++    max_q: int
++
++
++@dataclass(frozen=True)
++class C4ChainBatch:
++    first: int
++    stop: int
++    width: int
++    group: int
++    requests: slice
++    offsets: torch.Tensor
++    used: torch.Tensor
++    qli_used: torch.Tensor
++    qli_residual: torch.Tensor
++    qli_meta: torch.Tensor
++    sas_meta: torch.Tensor
++
++
++@dataclass(frozen=True)
++class C4ChainRequest:
++    batch: C4ChainBatch
++    block_table: torch.Tensor
++
++
++def stripe_plan(offsets_cpu, group, local_rank):
++    if (group not in (2, 4, 8) or not 0 <= local_rank < group
++            or len(offsets_cpu) < 2 or offsets_cpu[0] != 0
++            or any(b <= a for a, b in zip(offsets_cpu, offsets_cpu[1:]))):
++        return None
++    rows = offsets_cpu[-1]
++    width = (rows + group - 1) // group
++    if (group - 1) * width >= rows:
++        return None
++    first, stop = local_rank * width, min((local_rank + 1) * width, rows)
++    first_req = bisect_right(offsets_cpu, first) - 1
++    last_req = bisect_left(offsets_cpu, stop) - 1
++    max_q = max(min(stop, offsets_cpu[i+1]) - max(first, offsets_cpu[i])
++                for i in range(first_req, last_req + 1))
++    return C4Stripe(first, stop, width, slice(first_req, last_req + 1),
++                    offsets_cpu[last_req+1] - stop, max_q)
++
++
++def device_geometry(plan, offsets, ends):
++    reqs = plan.requests
++    local_offsets = offsets[reqs.start:reqs.stop + 1].to(torch.int32) - plan.first
++    local_offsets.clamp_(min=0, max=plan.stop - plan.first)
++    used = ends[reqs].to(torch.int32)
++    if plan.right_trim:
++        # Only the final intersected request can lose rows on its right.
++        # Copy before modifying when the int32 view aliases the original batch.
++        used = used.clone()
++        used[-1:].sub_(plan.right_trim)
++    return local_offsets, used, used.div(4, rounding_mode="floor"), used.remainder(4)
++
++
++def build_tilings(plan, offsets, used, qli_used, qli_residual, group, max_kv, ops):
++    count = plan.requests.stop - plan.requests.start
++    qli_meta = ops.npu_quant_lightning_indexer_v2_metadata(
++        num_heads_q=64, num_heads_k=1, head_dim=128, topk=512, quant_mode=2,
++        cu_seqlens_q=offsets, seqused_k=qli_used, cmp_residual_k=qli_residual,
++        batch_size=count, max_seqlen_q=plan.max_q, max_seqlen_k=max_kv // 4,
++        layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=4, device=str(offsets.device),
++    )
++    sas_meta = ops.npu_sparse_attn_sharedkv_metadata(
++        num_heads_q=group * 8, num_heads_kv=1, head_dim=512,
++        cu_seqlens_q=offsets, cu_seqlens_ori_kv=offsets, seqused_kv=used,
++        batch_size=count, device=str(offsets.device), max_seqlen_q=plan.max_q,
++        max_seqlen_kv=max_kv, cmp_topk=512, has_ori_kv=True, has_cmp_kv=True,
++        cmp_ratio=4, ori_mask_mode=4, cmp_mask_mode=3, ori_win_left=127, ori_win_right=0,
++        layout_q="TND", layout_kv="PA_ND",
++    )
++    return qli_meta, sas_meta
++
++
++def attach(builder, common, req, max_kv, full_graph_mode):
++    cache = builder.common_ratio_to_sas_metadata
++    if (not ENABLED or full_graph_mode or not cache.get(LIVE_BATCH) or not common.causal
++            or not builder.num_decodes or not builder.num_prefills or builder.num_actual_tokens < 8192
++            or req.num_actual_reqs != common.num_reqs):
++        return
++    cfg = builder.vllm_config
++    spec, parallel = cfg.speculative_config, cfg.parallel_config
++    hf = builder.model_config.hf_config
++    if (os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1") != "1"
++            or not parallel.use_sequence_parallel_moe
++            or (parallel.data_parallel_size, parallel.tensor_parallel_size, parallel.pipeline_parallel_size,
++                parallel.prefill_context_parallel_size, parallel.decode_context_parallel_size) != (1, 8, 1, 1, 1)
++            or getattr(parallel, "enable_dbo", False) or getattr(parallel, "use_ubatching", False)
++            or cfg.compilation_config.cudagraph_mode.name != "FULL_DECODE_ONLY"
++            or cfg.cache_config.enable_prefix_caching or cfg.kv_transfer_config is not None
++            or spec is None or spec.method != "dspark" or spec.num_speculative_tokens != 7
++            or getattr(spec, "enable_adaptive_verification", False)
++            or getattr(hf, "use_index_cache", False) or getattr(hf, "vision_n_layers", 0)
++            or (hf.index_n_heads, hf.index_head_dim, hf.index_topk, hf.sliding_window) != (64, 128, 512, 128)):
++        return
++    batch = cache.get(_BATCH)
++    if _BATCH not in cache:
++        from vllm.distributed import get_tp_group
++        from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
++        from vllm_ascend.device.device_op import DeviceOperator
++
++        group = int(os.environ["XMD_C4_SHADOW_WEIGHT_GROUP"])
++        c4_plan = get_dsa_attn_kv_plan(cfg, 4)
++        if c4_plan.layout_kv != "PA_ND" or DeviceOperator.get_dsa_indexer_quant_mode() != 2:
++            cache[_BATCH] = None
++            return
++        offsets_cpu = common.query_start_loc_cpu[:common.num_reqs+1].tolist()
++        if offsets_cpu[-1] != builder.num_actual_tokens:
++            cache[_BATCH] = None
++            return
++        stripe = stripe_plan(offsets_cpu, group, get_tp_group().rank_in_group % group)
++        if stripe is None:
++            cache[_BATCH] = None
++            return
++        offsets, used, quot, rem = device_geometry(stripe, req.query_start_loc, req.seq_lens)
++        qli_meta, sas_meta = build_tilings(stripe, offsets, used, quot, rem, group, max_kv, torch.ops._C_ascend)
++        batch = C4ChainBatch(stripe.first, stripe.stop, stripe.width, group, stripe.requests,
++                            offsets, used, quot, rem, qli_meta, sas_meta)
++        cache[_BATCH] = batch
++    if batch is not None:
++        # Cache groups share the row mapping, not physical pages. Do not cache
++        # block tables in the shared dictionary or reuse them across batches.
++        req.xmd_c4_chain = C4ChainRequest(batch, req.block_table[batch.requests])

@@ -1,0 +1,127 @@
+--- a/vllm_ascend/patch/platform/patch_kv_cache_utils.py
++++ b/vllm_ascend/patch/platform/patch_kv_cache_utils.py
+@@ -27,6 +27,7 @@
+ from vllm_ascend.core.kv_cache_interface import (
+     is_prefix_cacheable,
+ )
++from vllm_ascend.models.deepseek_v4 import kv_arena_alignment
+ from vllm_ascend.models.deepseek_v41.cache_config import (
+     get_deepseek_v41_kv_cache_config,
+     get_deepseek_v41_pool_bytes_per_block,
+@@ -577,6 +578,16 @@
+     bytes_per_tuple = sum(page_sizes)
+     num_blocks = available_memory // (bytes_per_tuple * num_tuple_slots)
+     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
++    if kv_arena_alignment.enabled(vllm_config):
++        multiple = kv_arena_alignment.block_multiple(
++            page_sizes, bucketed, mtp_layer_names, mtp_page_size, num_tuple_slots)
++        aligned = num_blocks // multiple * multiple
++        if multiple > 4 or aligned <= 1:
++            raise ValueError("Unsupported DeepSeek-V4 KV arena alignment geometry.")
++        logger.info(
++            "DSV4 KV arena alignment: blocks=%d effective=%d multiple=%d",
++            num_blocks, aligned, multiple)
++        num_blocks = aligned
+ 
+     tuple_stride = bytes_per_tuple * num_blocks
+     backing_size = tuple_stride * num_tuple_slots
+@@ -702,6 +713,19 @@
+     return _orig_builder_pool_bytes_per_block(builder, vllm_config, kv_cache_groups)
+ 
+ 
++def _dsv4_aligned_admission_bytes(vllm_config, kv_cache_groups, required_bytes):
++    if not kv_arena_alignment.enabled(vllm_config):
++        return required_bytes
++    geometry = _get_deepseek_v4_cache_layout(kv_cache_groups)
++    multiple = kv_arena_alignment.block_multiple(*geometry)
++    if multiple > 4:
++        raise ValueError("Unsupported DeepSeek-V4 KV arena alignment geometry.")
++    bytes_per_block = sum(geometry[0]) * geometry[-1]
++    # Upstream checks memory after reserving one permanent null block.
++    minimum_total = round_up(cdiv(required_bytes, bytes_per_block) + 1, multiple)
++    return (minimum_total - 1) * bytes_per_block
++
++
+ # vLLM #42309 threads the platform's ``KVCacheConfigBuilder`` through KV cache
+ # admission on main, so ``_max_memory_usage_bytes_from_groups`` gained a leading
+ # ``builder`` argument. The v0.32.0 lane keeps the pre-#42309 two-argument
+@@ -732,11 +756,12 @@
+             for group in kv_cache_groups
+             if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+         )
+-        return sum(
++        required_bytes = sum(
+             num_layer_tuples * group.kv_cache_spec.max_memory_usage_pages(vllm_config) * layer_tuple_bytes
+             for group in kv_cache_groups
+             if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+         )
++        return _dsv4_aligned_admission_bytes(vllm_config, kv_cache_groups, required_bytes)
+ 
+ else:
+ 
+@@ -776,11 +801,12 @@
+             for group in kv_cache_groups
+             if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+         )
+-        return sum(
++        required_bytes = sum(
+             num_layer_tuples * group.kv_cache_spec.max_memory_usage_pages(vllm_config) * layer_tuple_bytes
+             for group in kv_cache_groups
+             if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+         )
++        return _dsv4_aligned_admission_bytes(vllm_config, kv_cache_groups, required_bytes)
+ 
+ 
+ def _get_ascend_kv_cache_groups(
+--- a/vllm_ascend/worker/v2/attn_utils.py
++++ b/vllm_ascend/worker/v2/attn_utils.py
+@@ -1280,6 +1280,15 @@
+             alignment,
+             device,
+         )
++        from vllm_ascend.models.deepseek_v4 import kv_arena_alignment
++
++        if not uses_turboquant and kv_arena_alignment.enabled(vllm_config):
++            alignment_bytes = kv_arena_alignment.ALIGNMENT
++            if dsv4_backing.data_ptr() % alignment_bytes or any(
++                start % alignment_bytes for _, start, _ in dsv4_regions
++            ):
++                raise RuntimeError("DeepSeek-V4 KV arena or region is not 256-byte aligned.")
++            logger.info("DSV4 KV arena and %d regions are 256-byte aligned.", len(dsv4_regions))
+         for layer_name, start, layer_size in dsv4_regions:
+             kv_cache_raw_tensors[layer_name] = dsv4_backing[start : start + layer_size]
+ 
+--- /dev/null
++++ b/vllm_ascend/models/deepseek_v4/kv_arena_alignment.py
+@@ -0,0 +1,31 @@
++"""Constrain native DSV4 tuple-arena offsets to 256-byte boundaries."""
++import math
++import os
++
++ALIGNMENT = 256
++
++
++def enabled(config):
++    if os.environ.get("XMD_DSV4_KV_ARENA_256") != "1":
++        return False
++    p = config.parallel_config
++    return (p.tensor_parallel_size == 8 and p.data_parallel_size == 1
++            and p.pipeline_parallel_size == 1 and p.prefill_context_parallel_size == 1
++            and p.decode_context_parallel_size == 1 and config.kv_transfer_config is None)
++
++
++def block_multiple(page_sizes, bucketed, mtp_names, mtp_page_size, slots):
++    """Greatest divisor of alignment shared by all published offset coefficients."""
++    prefix = {}
++    total = 0
++    for size in page_sizes:
++        prefix[size] = total
++        total += size
++    divisor = ALIGNMENT
++    for buckets in bucketed:
++        for size, layers in buckets.items():
++            for index in range(len(layers)):
++                divisor = math.gcd(divisor, index*total + prefix[size])
++    for index,_ in enumerate(mtp_names, start=slots-len(mtp_names)):
++        divisor = math.gcd(divisor, index*total + prefix[mtp_page_size])
++    return ALIGNMENT//divisor

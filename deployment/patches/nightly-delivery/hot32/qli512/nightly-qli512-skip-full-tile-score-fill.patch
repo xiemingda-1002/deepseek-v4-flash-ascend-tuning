@@ -1,0 +1,23 @@
+diff --git a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h
+index 34174ef..a68da3d 100644
+--- a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h
++++ b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h
+@@ -1083,8 +1083,16 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
+             LocalTensor<float> sortScoreUb = sortBuff;
+             LocalTensor<float> sortIndiceUb = sortBuff[cuS2LenVecAlign];
+             PipeBarrier<PIPE_V>();
+-            Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), QLIV2ServiceVec::NEG_INF, cuS2LenVecAlign);
+-            PipeBarrier<PIPE_V>();
++            const bool fullTile = cuS2Len == static_cast<int32_t>(s2BaseSize_) &&
++                                  cuS2LenVecAlign == cuS2Len;
++            const bool needsScoreFill = !fullTile || constInfo_.candidateMode != CANDIDATE_MODE_OFF ||
++                                        constInfo_.sparseCount != 512;
++            if (needsScoreFill) {
++                Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), QLIV2ServiceVec::NEG_INF,
++                          cuS2LenVecAlign);
++                PipeBarrier<PIPE_V>();
++            }
++            // Adds overwrites every score lane consumed by SortAll on full tiles.
+             Adds(sortScoreUb, mmInUb, 0.0f, cuS2Len);
+             PipeBarrier<PIPE_V>();
+             inQueue_.FreeTensor(mmInUb);

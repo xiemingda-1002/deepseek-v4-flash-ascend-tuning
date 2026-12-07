@@ -1,0 +1,450 @@
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -115,6 +115,7 @@
+ from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+ from vllm_ascend.worker.utils import disable_compilation
+ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
++from vllm_ascend.models.deepseek_v4 import c4_multilayer_acceptance
+ from vllm_ascend.worker.v2.attn_utils import (
+     build_attn_state,
+     skip_ring_state_update,
+@@ -1174,6 +1175,8 @@
+     ) -> AscendInputBatch:
+         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
+         # only feeds FastPrefillHelper, which this Ascend path does not use.
++        if c4_multilayer_acceptance.ENABLED:
++            c4_multilayer_acceptance.note_batch(scheduler_output, self.vllm_config.model_config.hf_config)
+         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+ 
+     def prepare_dummy_attn(
+diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
+--- a/vllm_ascend/attention/dsa_v1.py
++++ b/vllm_ascend/attention/dsa_v1.py
+@@ -52,6 +52,7 @@
+ )
+ from vllm_ascend.distributed.parallel_state import get_otp_group
+ from vllm_ascend.models.deepseek_v4 import c4_layer2_replace
++from vllm_ascend.models.deepseek_v4 import c4_multilayer_acceptance
+ from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
+ from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
+ from vllm_ascend.ops.cv_linear import CVLinearWrapper
+@@ -2377,6 +2378,8 @@
+         self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
+ 
+     def _write_kv_cache(self, cache, kv, slot_mapping, *, quantize: bool):
++        if c4_multilayer_acceptance.ENABLED:
++            c4_multilayer_acceptance.note_slots("c4" if quantize else "swa", kv, slot_mapping)
+         if self.turboquant is not None:
+             if kv is None or kv.shape[0] == 0:
+                 return
+@@ -2665,14 +2668,21 @@
+                 oproj_tp_enable(), cache_is_prepared,
+             )
+             if selection is not None:
+-                attention = self._forward_attention(
+-                    layer_name, hidden_states[:actual_tokens], kv_cache, layer_metadata,
+-                    cache_is_prepared, c4_selection=selection,
+-                )
+-                latent = c4_layer2_replace.latent(
+-                    self, attention, req_metadata.cos[layer_name], req_metadata.sin[layer_name],
+-                    selection, actual_tokens, o_proj_input_shape[0],
+-                )
++                probe = c4_multilayer_acceptance.new_probe(layer_name, selection, actual_tokens, o_proj_input_shape[0])
++                with c4_multilayer_acceptance.capture(probe):
++                    attention = self._forward_attention(
++                        layer_name, hidden_states[:actual_tokens], kv_cache, layer_metadata,
++                        cache_is_prepared, c4_selection=selection,
++                    )
++                with c4_multilayer_acceptance.capture(probe):
++                    latent = c4_layer2_replace.latent(
++                        self, attention, req_metadata.cos[layer_name], req_metadata.sin[layer_name],
++                        selection, actual_tokens, o_proj_input_shape[0],
++                    )
++                if probe is not None:
++                    latent = c4_multilayer_acceptance.compare_before_wo_b(
++                        probe, latent, actual_tokens, o_proj_input_shape[0],
++                    )
+                 output[...] = self.wo_b(latent)
+                 # The borrowed receive view remains live through native wo_b.
+                 # One fenced allocation can serve all selected target layers.
+@@ -2929,6 +2939,8 @@
+             tail_overlap_output = overlap_result, e_tail_overlap_done
+ 
+         if q_stripe is not None:
++            if c4_multilayer_acceptance.ENABLED:
++                c4_multilayer_acceptance.note_stock_qr(self, qr, cos, sin)
+             cos, sin = cos[q_stripe], sin[q_stripe]
+         q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
+         torch.ops._C_ascend.inplace_partial_rotary_mul(
+@@ -3177,7 +3189,10 @@
+                 attn_kwargs["cmp_sparse_indices"] = compress_topk_idxs
+ 
+         if c4_selection is not None:
+-            attn_kwargs = c4_layer2_replace.local_sas_args(self, attn_kwargs, c4_selection)
++            stock_sas_args = attn_kwargs
++            attn_kwargs = c4_layer2_replace.local_sas_args(self, stock_sas_args, c4_selection)
++            if c4_multilayer_acceptance.ENABLED:
++                c4_multilayer_acceptance.note_sas(attn_op, stock_sas_args, attn_kwargs)
+         if self.turboquant is not None:
+             q = self.turboquant.forward(q)
+         with attention_transfer_window():
+diff --git a/vllm_ascend/models/deepseek_v4/indexer.py b/vllm_ascend/models/deepseek_v4/indexer.py
+--- a/vllm_ascend/models/deepseek_v4/indexer.py
++++ b/vllm_ascend/models/deepseek_v4/indexer.py
+@@ -39,6 +39,7 @@
+ from vllm.v1.kv_cache_interface import KVCacheSpec
+ 
+ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
++from vllm_ascend.models.deepseek_v4 import c4_multilayer_acceptance
+ from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata, Compressor
+ from vllm_ascend.ops.cv_linear import CVLinearWrapper
+ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+@@ -216,6 +217,8 @@
+         full_cache: torch.Tensor | None,
+         slot_mapping: torch.Tensor,
+     ):
++        if c4_multilayer_acceptance.ENABLED:
++            c4_multilayer_acceptance.note_slots("index_key", key, slot_mapping)
+         return self.device_operator.indexer_quant_scatter_part1(
+             key,
+             key_cache,
+@@ -229,6 +232,8 @@
+         scale_cache: torch.Tensor,
+         slot_mapping: torch.Tensor,
+     ) -> None:
++        if c4_multilayer_acceptance.ENABLED:
++            c4_multilayer_acceptance.note_slots("index_scale", key_scale, slot_mapping)
+         self.device_operator.dsa_indexer_scatter_scale_part3(
+             key_scale,
+             scale_cache,
+@@ -247,10 +252,11 @@
+         c4_chain: typing.Any = None,
+     ) -> torch.Tensor:
+         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
++        reference = (query, weights, query_scale) if c4_multilayer_acceptance.ENABLED and c4_multilayer_acceptance.active() else None
+         if c4_chain is not None:
+             stripe = slice(c4_chain.batch.first, c4_chain.batch.stop)
+             query, weights, query_scale = query[stripe], weights[stripe], query_scale[stripe]
+-        topk_idxs, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
++        args = dict(
+             query=query,
+             key=key_cache,
+             weights=self.device_operator.prepare_dsa_indexer_weights(weights),
+@@ -269,6 +275,18 @@
+             cmp_ratio=4,
+             return_value=0,
+         )
++        if reference is not None:
++            full_q, full_weights, full_scale = reference
++            c4_multilayer_acceptance.save_qli_reference(dict(
++                args, query=full_q, weights=self.device_operator.prepare_dsa_indexer_weights(full_weights),
++                query_dequant_scale=self.device_operator.prepare_dsa_indexer_query_scale(full_scale),
++                cu_seqlens_q=metadata.qli_cu_seqlens_q, seqused_k=metadata.qli_seqused_k,
++                cmp_residual_k=metadata.qli_cmp_residual_k, block_table=metadata.block_table,
++                metadata=metadata.qli_metadata,
++            ), c4_chain)
++        topk_idxs, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(**args)
++        if reference is not None:
++            c4_multilayer_acceptance.note_qli_output(topk_idxs)
+         return topk_idxs
+ 
+     def quantize_update_cache_and_select_topk(
+diff --git a/vllm_ascend/worker/v2/aclgraph_utils.py b/vllm_ascend/worker/v2/aclgraph_utils.py
+--- a/vllm_ascend/worker/v2/aclgraph_utils.py
++++ b/vllm_ascend/worker/v2/aclgraph_utils.py
+@@ -78,6 +78,9 @@
+             if impl_cls is not None:
+                 return backend
+     raise RuntimeError("No executable attention backend is available for full-graph parameter updates.")
++
++
++from vllm_ascend.models.deepseek_v4 import c4_multilayer_acceptance
+ 
+ 
+ class ModelAclGraphManager(ModelCudaGraphManager):
+@@ -143,10 +146,13 @@
+                 ):
+                     prepare_engram()
+             if use_updatable_graph(attn_backend):
+-                return self._updatable_graph_replay(desc, attn_metadata)
++                result = self._updatable_graph_replay(desc, attn_metadata)
+             else:
+                 # This will be removed once the refactoring is fully complete.
+-                return self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
++                result = self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
++            if c4_multilayer_acceptance.ENABLED:
++                c4_multilayer_acceptance.note_full_replay(desc)
++            return result
+         finally:
+             if metadata is not None:
+                 metadata.finish_replay()
+diff --git a/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py b/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py
+--- a/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py
++++ b/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py
+@@ -6,6 +6,8 @@
+ import torch
+ import torch.distributed as dist
+ import torch_npu
++
++from vllm_ascend.models.deepseek_v4 import c4_multilayer_acceptance
+ 
+ ENABLED = os.environ.get("XMD_C4_LAYER2_REPLACE") == "1"
+ 
+@@ -127,7 +129,11 @@
+     count = weights.group * stripe.width
+     packed = send[:count].view(weights.group, stripe.width, 1024)
+     packed[:, :n].copy_(local.transpose(0, 1))
++    if c4_multilayer_acceptance.ENABLED:
++        c4_multilayer_acceptance.prime_transport(packed, recv, rows, n)
+     if n < stripe.width:
+         packed[:, n:].zero_()
+     dist.all_to_all_single(recv[:count].view(-1), packed.view(-1), group=weights.comm)
++    if c4_multilayer_acceptance.ENABLED:
++        c4_multilayer_acceptance.note_transport(packed, recv, rows, n)
+     return recover_padded(recv, rows, physical)
+diff --git a/vllm_ascend/models/deepseek_v4/c4_multilayer_acceptance.py b/vllm_ascend/models/deepseek_v4/c4_multilayer_acceptance.py
+new file mode 100644
+--- /dev/null
++++ b/vllm_ascend/models/deepseek_v4/c4_multilayer_acceptance.py
+@@ -0,0 +1,240 @@
++"""Bounded per-layer verification of the actual grouped C4 production path."""
++from contextlib import contextmanager, nullcontext
++from contextvars import ContextVar
++import hashlib
++import json
++import os
++
++import torch
++import torch.distributed as dist
++
++from vllm_ascend.models.deepseek_v4.c4_chain_layers import configured_layers, target_index
++
++ENABLED = os.getenv("XMD_C4_MULTILAYER_ACCEPTANCE") == "1"
++_CAPTURE = ContextVar("xmd_c4_multilayer_acceptance", default=None)
++_targets = frozenset()
++_step = 0
++_batch_probes = 0
++_attempted = {}
++_sampled_pad = set()
++_full_replay_logged = False
++
++
++def _emit(event, **fields):
++    print("XMD_C4_MULTILAYER_ACCEPTANCE " + json.dumps(
++        dict(event=event, rank=dist.get_rank(), **fields), separators=(",", ":")), flush=True)
++
++
++def note_batch(scheduled, hf_config):
++    global _targets, _step, _batch_probes
++    if not ENABLED or not scheduled.total_num_scheduled_tokens or _full_replay_logged:
++        return
++    if not _targets:
++        _targets = configured_layers(hf_config)
++    _step += 1
++    _batch_probes = 0
++
++
++def new_probe(layer, selected, rows, physical):
++    global _batch_probes
++    if not ENABLED or selected is None or not _step:
++        return None
++    index = target_index(str(layer))
++    if index not in _targets or index in _sampled_pad:
++        return None
++    previous = _attempted.get(index, 0)
++    group, width = selected.batch.group, selected.batch.width
++    if previous and group * width == rows:
++        return None
++    limit = int(os.getenv("XMD_C4_ACCEPTANCE_LAYERS_PER_BATCH", "3"))
++    if not 1 <= limit <= 3:
++        raise ValueError("XMD_C4_ACCEPTANCE_LAYERS_PER_BATCH must be 1 to 3")
++    if _batch_probes >= limit:
++        return None
++    _batch_probes += 1
++    _attempted[index] = previous + 1
++    return dict(layer=index, layer_name=str(layer), step=_step, attempt=previous+1,
++                selected=selected, writes=[], qli_calls=0, sas_calls=0)
++
++
++def capture(probe):
++    return _scope(probe) if probe is not None else nullcontext()
++
++
++@contextmanager
++def _scope(probe):
++    token = _CAPTURE.set(probe)
++    try:
++        yield
++    finally:
++        _CAPTURE.reset(token)
++
++
++def note_slots(name, values, slots):
++    probe = _CAPTURE.get()
++    if probe is not None:
++        probe["writes"].append((name, values.size(0), slots))
++
++
++def note_stock_qr(impl, qr, cos, sin):
++    probe = _CAPTURE.get()
++    if probe is not None:
++        probe.update(qr=qr, cos=cos, sin=sin, impl=impl)
++
++
++def save_qli_reference(args, chain):
++    probe = _CAPTURE.get()
++    if probe is not None:
++        if chain is not probe["selected"].qli:
++            raise RuntimeError("production QLI did not receive the selected cache group")
++        probe["qli_calls"] += 1
++        probe["qli_reference"] = args
++
++
++def prime_transport(packed, recv, rows, n):
++    probe = _CAPTURE.get()
++    if probe is None:
++        return
++    total = packed.shape[0] * packed.shape[1]
++    # Exercise both zero-fill and the actual collective. A stale zero
++    # buffer must not satisfy the check by accident.
++    packed[:, n:].fill_(1)
++    recv[rows:total].fill_(1)
++
++
++def note_transport(packed, recv, rows, n):
++    probe = _CAPTURE.get()
++    if probe is None:
++        return
++    group, width, _ = packed.shape
++    total = group * width
++    sender_pad = width - n
++    send_nonzero = packed[:, n:].contiguous().view(torch.int16).count_nonzero()
++    recv_nonzero = recv[rows:total].contiguous().view(torch.int16).count_nonzero()
++    probe["transport"] = (total-rows, sender_pad, send_nonzero, recv_nonzero)
++
++
++def active():
++    return _CAPTURE.get() is not None
++
++
++def note_qli_output(indices):
++    probe = _CAPTURE.get()
++    if probe is not None:
++        probe["local_indices"] = indices
++
++
++def note_sas(op, stock_args, candidate_args):
++    probe = _CAPTURE.get()
++    if probe is not None:
++        probe["sas_calls"] += 1
++        probe.update(sas_op=op, stock_sas=stock_args, local_sas=candidate_args)
++
++
++def _bits(x, y):
++    if x.dtype != y.dtype or x.shape != y.shape:
++        raise ValueError("production and stock output geometry differ")
++    if x.dtype == torch.bfloat16:
++        x, y = x.contiguous().view(torch.int16), y.contiguous().view(torch.int16)
++    return int((x != y).count_nonzero().item())
++
++
++def _slot_summary(kind, rows, slots):
++    host = slots.detach().cpu().contiguous()
++    if host.ndim == 1:
++        valid = host >= 0
++    elif host.ndim == 2:
++        valid = (host >= 0).all(dim=1)
++    else:
++        raise ValueError(f"unrecognized native {kind} slot shape {host.shape}")
++    return dict(kind=kind, value_rows=rows, slots=int(host.size(0)), valid_slots=int(valid.sum()),
++                sha256=hashlib.sha256(host.numpy().tobytes()).hexdigest())
++
++
++def verdict(indices, latent, padding, transport_send, transport_recv, slot_order, slot_rows_ok, transport_pad):
++    checked = transport_pad > 0
++    clean = not any((indices, latent, padding, transport_send, transport_recv)) and slot_order and slot_rows_ok
++    return ("pass" if clean and checked else "padding_not_exercised" if clean else "mismatch"), checked
++
++
++def compare_before_wo_b(probe, produced, rows, physical):
++    if probe is None:
++        return produced
++    from vllm_ascend.device.device_op import DeviceOperator
++    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
++
++    impl, sel = probe["impl"], probe["selected"]
++    batch = sel.batch
++    if probe["qli_calls"] != 1 or probe["sas_calls"] != 1:
++        raise RuntimeError("production verification did not exercise one QLI and one SAS")
++    candidate_args = probe["local_sas"]
++    if (candidate_args["cmp_sparse_indices"] is not probe["local_indices"]
++            or candidate_args["metadata"] is not batch.sas_meta):
++        raise RuntimeError("production SAS did not consume same-dispatch local QLI indices and metadata")
++    # Full-width native operators replay the read-only half of this layer.
++    # KV writes were performed exactly once by the production call and are
++    # complete by its stock stream dependency before SAS/AllToAll.
++    qli_stock = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(**probe["qli_reference"])[0]
++    qr, cos, sin = [probe[k] for k in ("qr", "cos", "sin")]
++    quant, scale = impl.cv_wq_b.quantize(qr)
++    query = impl.cv_wq_b.matmul(quant, scale).unflatten(-1, (impl.n_local_heads, impl.head_dim))
++    query = DeviceOperator.apply_dsa_q_rms(query, impl.eps, impl.q_norm_without_weight)
++    rotate = torch.ops._C_ascend.inplace_partial_rotary_mul
++    keys = dict(rotary_mode="interleave", partial_slice=[impl.nope_head_dim, impl.head_dim])
++    rotate(query.unsqueeze(1), cos, sin, **keys)
++    raw_sas = probe["sas_op"](query, **dict(probe["stock_sas"], cmp_sparse_indices=qli_stock))[0]
++    stock_o = query.new_zeros((physical, impl.n_local_heads, impl.head_dim))
++    stock_o[:rows].copy_(raw_sas)
++    negate = get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
++    rotate(stock_o[:rows].unsqueeze(1), cos[:rows], sin[:rows] if negate else -sin[:rows],
++           negate_sin=negate, **keys)
++    expected = impl._wo_a_bmm(stock_o.view(physical, impl.n_local_groups, -1)).reshape(physical, -1)
++    if expected.shape != produced.shape or expected.shape != (physical, 1024):
++        raise RuntimeError("not the full production wo_b input geometry")
++
++    indices = _bits(probe["local_indices"], qli_stock[batch.first:batch.stop])
++    latent = _bits(produced, expected)
++    trailing = produced[rows:].contiguous().view(torch.int16)
++    pad_nonzero = int(trailing.count_nonzero().item())
++    writes = [_slot_summary(kind, count, slots) for kind, count, slots in probe["writes"]]
++    names = [w["kind"] for w in writes]
++    order = names == ["swa", "index_key", "index_scale", "c4"]
++    shape_ok = all(w["value_rows"] == w["slots"] for w in writes)
++    if order:
++        swa, key, scale, compressed = writes
++        shape_ok &= (swa["slots"] == rows == swa["valid_slots"] and key["sha256"] == scale["sha256"]
++                     and key["slots"] == scale["slots"] == compressed["slots"]
++                     and key["valid_slots"] == scale["valid_slots"] == compressed["valid_slots"])
++    transport_pad, sender_pad, send_nonzero, recv_nonzero = probe["transport"]
++    send_bits, recv_bits = int(send_nonzero.item()), int(recv_nonzero.item())
++    state, padded = verdict(indices, latent, pad_nonzero, send_bits, recv_bits, order, shape_ok, transport_pad)
++    if padded:
++        # Scope progress follows the common geometry, not rank-local errors.
++        _sampled_pad.add(probe["layer"])
++    weights = impl.xmd_c4_shadow_weights
++    payload = torch.cat((probe["stock_sas"]["cu_seqlens_q"], probe["stock_sas"]["seqused_kv"])).cpu()
++    geometry = hashlib.sha256(payload.contiguous().numpy().tobytes()).hexdigest()
++    _emit("padded_latent", attempt=probe["attempt"], step=probe["step"], status=state,
++          layer=probe["layer"], rows=rows, physical=physical,
++          group=batch.group, first=batch.first, stop=batch.stop, padding_checked=physical > rows,
++          transport_padding_rows=transport_pad, transport_pad_rows=transport_pad,
++          transport_sender_pad_rows=sender_pad, transport_send_nonzero_bits=send_bits,
++          transport_recv_nonzero_bits=recv_bits,
++          weight_shapes=[list(t.shape) for t in (weights.q_weight, weights.q_scale, weights.o_weight, weights.sinks)],
++          weight_first_rank=weights.first_rank,
++          qli_indices_different=indices, full_wo_b_input_different=latent,
++          padding_nonzero_bits=pad_nonzero, slot_order_matches_native_multistream=order,
++          slot_rows_match=bool(shape_ok), writes=writes, geometry=geometry,
++          output="stock_diagnostic_reference")
++    # In the diagnostic only, feed stock latent to wo_b. The candidate was
++    # computed from the actual selection and remains byte-compared above.
++    return expected
++
++
++def note_full_replay(desc):
++    global _full_replay_logged
++    if (ENABLED and _targets and _sampled_pad == _targets and not _full_replay_logged
++            and desc.cg_mode.name == "FULL"):
++        _full_replay_logged = True
++        _emit("full_replay_after_mixed", graph=desc.cg_mode.name, padded_tokens=desc.num_tokens,
++              step=_step, layers=sorted(_sampled_pad))

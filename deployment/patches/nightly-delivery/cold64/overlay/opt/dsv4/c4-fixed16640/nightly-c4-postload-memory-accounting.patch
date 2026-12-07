@@ -1,0 +1,32 @@
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -358,8 +358,28 @@ class NPUModelRunner(GPUModelRunner):
+             if load_dummy_weights:
+                 raise ValueError("C4 shadow weight validation requires real model weights")
+             from vllm_ascend.models.deepseek_v4.c4_shadow_weights import prepare_layer2_shadow_weights
++            from torch.distributed import get_rank
+ 
++            if getattr(self, "_xmd_c4_postload_accounted", False):
++                raise RuntimeError("C4 post-load memory was already accounted")
++            before = torch.npu.memory_allocated(self.device)
+             prepare_layer2_shadow_weights(self, c4_shadow_group)
++            after = torch.npu.memory_allocated(self.device)
++            added = after - before
++            # Stock DeviceMemoryProfiler has already closed. The default
++            # allocator's persistent tensors are excluded from both the
++            # upcoming activation peak difference and the non-torch delta.
++            # In sleep mode, untracked CaMem bytes must remain in non-torch.
++            if added < 0 or (added == 0 and not self.vllm_config.model_config.enable_sleep_mode):
++                raise RuntimeError(f"C4 post-load allocator did not report a positive delta: {before=} {after=}")
++            self.model_memory_usage += added
++            self._xmd_c4_postload_accounted = True
++            print(
++                f"XMD_C4_POSTLOAD_MEMORY rank={get_rank()} group={c4_shadow_group} "
++                f"allocated_before={before} allocated_after={after} added_bytes={added} "
++                f"model_memory_usage={int(self.model_memory_usage)}",
++                flush=True,
++            )
+ 
+         # In cudagraph modes the dumper must be started before graph capture so
+         # that aclgraph capture/replay is instrumented (v1 parity: v1 starts

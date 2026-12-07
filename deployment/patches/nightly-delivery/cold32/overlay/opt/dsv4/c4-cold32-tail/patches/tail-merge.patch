@@ -1,0 +1,150 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index cec96d2..c859b0b 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable
+@@ -567,6 +568,83 @@ class Scheduler(SchedulerInterface):
+         )
+         return blocks, num_local, shared_prefix_boundary, False
+ 
++    def _dsv4_cold32_budget_mode(self) -> str:
++        mode = os.environ.get("XMD_DSV4_COLD32_TAIL_MERGE", "")
++        if mode not in ("soft", "merge"):
++            self._dsv4_cold32_validated_budget = ""
++            return ""
++        parallel = self.parallel_config
++        spec = self.vllm_config.speculative_config
++        if (
++            self.vllm_config.model_config.hf_config.model_type != "deepseek_v4"
++            or not self.use_v2_model_runner
++            or not self.scheduler_config.async_scheduling
++            or self.policy is not SchedulingPolicy.FCFS
++            or (
++                parallel.data_parallel_size,
++                parallel.tensor_parallel_size,
++                parallel.pipeline_parallel_size,
++                parallel.prefill_context_parallel_size,
++                parallel.decode_context_parallel_size,
++            ) != (1, 8, 1, 1, 1)
++            or not parallel.use_sequence_parallel_moe
++            or self.cache_config.enable_prefix_caching
++            or self.connector is not None or self.ec_connector is not None
++            or self.lora_config is not None or self.need_mamba_block_aligned_split
++            or spec is None or spec.method != "dspark" or self.num_spec_tokens != 7
++            or self.dynamic_sd_lookup is not None
++            or self.scheduler_config.max_num_batched_tokens != 17408
++            or self.max_num_scheduled_tokens != 17408
++        ):
++            raise ValueError("Cold32 tail merge experiment requires the fixed 17408 FC1 DSpark7 configuration")
++        self._dsv4_cold32_validated_budget = mode
++        self._dsv4_tail_warm_dir = os.environ.get("XMD_COLD64_TAIL_WARM_DIR")
++        return mode
++
++    def _dsv4_cold64_should_log_warm_hit(self) -> bool:
++        warm_dir = self._dsv4_tail_warm_dir
++        if not warm_dir:
++            return False
++        if os.path.isfile(os.path.join(warm_dir, "warm-observe-done")):
++            self._dsv4_tail_warm_dir = None
++            return False
++        return os.path.isfile(os.path.join(warm_dir, "warm-observe"))
++
++    def _dsv4_cold32_tail_extension(
++        self, request, grant, input_budget, draft_slots, scheduled_running,
++        scheduled_tokens, scheduled_spec_tokens, threshold,
++    ) -> int:
++        if (
++            not request.is_prefill_chunk
++            or request.has_encoder_inputs
++            or request.num_tokens != request.num_prompt_tokens
++            or request.num_output_placeholders
++            or request.spec_token_ids
++            or not 32000 <= request.num_prompt_tokens <= 34000
++            or request.num_computed_tokens < 16000
++            or grant < 8192
++            or grant + draft_slots != input_budget
++            or not scheduled_running
++        ):
++            return 0
++        remaining = request.num_prompt_tokens - request.num_computed_tokens
++        extension = remaining - grant
++        if (
++            not 0 < extension <= 1024
++            or (threshold > 0 and threshold < remaining)
++            or request.num_prompt_tokens + self.num_sampled_tokens_per_step > self.max_model_len
++            or self._reserve_prefill_lookahead(request, request.num_computed_tokens, remaining) != remaining
++        ):
++            return 0
++        for decode in scheduled_running:
++            req_id = decode.request_id
++            if (
++                decode.is_prefill_chunk or scheduled_tokens[req_id] != 8
++                or len(scheduled_spec_tokens.get(req_id, ())) != 7
++            ):
++                return 0
++        return extension
++
+     def _reserve_prefill_lookahead(
+         self,
+         request: Request,
+@@ -612,6 +690,11 @@ class Scheduler(SchedulerInterface):
+         spec = self.vllm_config.speculative_config
+         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+         input_budget = self.scheduler_config.max_num_batched_tokens
++        tail_merge = getattr(self, "_dsv4_cold32_validated_budget", None)
++        if tail_merge is None:
++            tail_merge = self._dsv4_cold32_budget_mode()
++        if tail_merge:
++            token_budget = input_budget = 16384
+         if self._pause_state == PauseState.PAUSED_ALL:
+             # Do not schedule any requests when paused.
+             token_budget = 0
+@@ -772,9 +855,41 @@ class Scheduler(SchedulerInterface):
+                 req_index += 1
+                 continue
+ 
++            extension = 0
++            if (
++                tail_merge == "merge" and not preempted_reqs
++                and req_index == len(self.running) - 1
++                and len(scheduled_running_reqs) == req_index
++            ):
++                extension = self._dsv4_cold32_tail_extension(
++                    request, num_new_tokens, input_budget, draft_slots, scheduled_running_reqs,
++                    num_scheduled_tokens, scheduled_spec_decode_tokens, long_prefill_token_threshold,
++                )
++
+             # Schedule newly needed KV blocks for the request.
+             with record_function_or_nullcontext("schedule: allocate_slots"):
+                 while True:
++                    if extension:
++                        # Failed allocations only reclaim already-skipped blocks,
++                        # identical for both grants at the same processed position.
++                        # Fall through to the original grant before any preemption.
++                        new_blocks = self.kv_cache_manager.allocate_slots(
++                            request, num_new_tokens + extension,
++                            num_lookahead_tokens=self.num_lookahead_tokens,
++                        )
++                        if new_blocks is not None:
++                            num_new_tokens += extension
++                            token_budget += extension
++                            input_budget += extension
++                            logged = getattr(self, "_dsv4_tail_merge_logged", 0)
++                            if logged < 4 and self._dsv4_cold64_should_log_warm_hit():
++                                self._dsv4_tail_merge_logged = logged + 1
++                                logger.info(
++                                    "XMD_DSV4_COLD32_TAIL_MERGE step=%d extra=%d prefill=%d decodes=%d",
++                                    self.current_step, extension, num_new_tokens, len(scheduled_running_reqs),
++                                )
++                            break
++                        extension = 0
+                     new_blocks = self.kv_cache_manager.allocate_slots(
+                         request,
+                         num_new_tokens,
