@@ -46,6 +46,8 @@ python3 tools/compare_runs.py results.csv
 
 ## 相关代码
 
-- [Ascend 910B 启动和验证工具](https://github.com/xiemingda-1002/deepseek-v4-flash-ascend-deploy)
+- [Ascend 910B 启动和验证工具](deployment/)
 
 [详细实验记录](experiment-record.md) 汇总四档配置、正负收益和验证边界。
+
+[数据与分析工具](analysis/) 提供逐轮指标、共用服务墙时分解和可运行的 DSpark 工作量复算样例。

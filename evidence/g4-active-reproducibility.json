@@ -1,0 +1,125 @@
+{
+  "32": {
+    "scope": "Algebraic split of mean request lifetime after the first token; it does not measure GPU steps or causality.",
+    "matched_requests": 48,
+    "reference": {
+      "output_tok_s": 609.0409,
+      "wall_s": 80.7039359100163,
+      "mean_ttft_s": 1.5961594406180666,
+      "mean_post_first_s": 17.48204349022126,
+      "mean_inflight": 11.347076575067412,
+      "dspark_proposals": 11994,
+      "mean_advance": 4.104135401033851,
+      "post_first_request_time_per_proposal_s": 0.06996315553865436
+    },
+    "candidate": {
+      "output_tok_s": 609.0362,
+      "wall_s": 80.70456474996172,
+      "mean_ttft_s": 1.6647744223009795,
+      "mean_post_first_s": 16.99520444477336,
+      "mean_inflight": 11.098244422661274,
+      "dspark_proposals": 11578,
+      "mean_advance": 4.249956814648471,
+      "post_first_request_time_per_proposal_s": 0.07045861231206782
+    },
+    "proposal_count_delta_pct": -3.4684008671002187,
+    "mean_post_first_delta_s": -0.4868390454478977,
+    "proposal_count_contribution_s": -0.6084943273531295,
+    "request_time_per_proposal_contribution_s": 0.12165528190523085,
+    "wall_delta_s": 0.0006288399454206228,
+    "wall_contributions_s": {
+      "ttft": 0.2935065132900169,
+      "proposal_count": -2.60288706631903,
+      "request_time_per_proposal": 0.5203909807966962,
+      "inflight": 1.7896184121777303
+    },
+    "candidate_deadline": {
+      "target_tok_s": 630.62,
+      "target_wall_s": 77.94234245662999,
+      "remaining_wall_s": 2.7622222933317317,
+      "late_by_request_id_s": {
+        "42": 1.5999927133419334,
+        "43": 0.2751931433197825,
+        "44": 1.0392157932841002,
+        "45": 2.7622222933317317
+      },
+      "first12_first_sse_s": 5.375635569915175,
+      "rolling_s": 59.16382858005818,
+      "rolling_pending_sse_gap_s": 16.230231080087833,
+      "rolling_idle_slot_s": 0.08815965009853244,
+      "tail_one_inflight_s": 1.1622295799897984,
+      "tail_two_inflight_s": 1.7230065000476316,
+      "tail_at_most_five_s": 4.365518320002593,
+      "required_rolling_only_reduction_pct": 4.6687686710369,
+      "required_early_fill_only_reduction_pct": 51.384106258812444,
+      "required_tail_at_most_five_only_reduction_pct": 63.273638795085645
+    },
+    "phase_delta_s": {
+      "before_first": 0.025970619986765087,
+      "fill_initial_12": -0.12738578009884804,
+      "steady_admissions": -2.8659198000095785,
+      "last_post_to_last_first": 0.07507315010298043,
+      "drain": 2.8928906499641016
+    }
+  },
+  "64": {
+    "scope": "Algebraic split of mean request lifetime after the first token; it does not measure GPU steps or causality.",
+    "matched_requests": 48,
+    "reference": {
+      "output_tok_s": 488.3693,
+      "wall_s": 100.6451490999898,
+      "mean_ttft_s": 3.246066673336221,
+      "mean_post_first_s": 20.665330925202095,
+      "mean_inflight": 11.4038986974878,
+      "dspark_proposals": 11609,
+      "mean_advance": 4.24162287880093,
+      "post_first_request_time_per_proposal_s": 0.08544542031266264
+    },
+    "candidate": {
+      "output_tok_s": 447.565,
+      "wall_s": 109.82090787997004,
+      "mean_ttft_s": 3.639019770625358,
+      "mean_post_first_s": 22.295456036869535,
+      "mean_inflight": 11.335317316082767,
+      "dspark_proposals": 12635,
+      "mean_advance": 3.896715472892758,
+      "post_first_request_time_per_proposal_s": 0.08469979341272162
+    },
+    "proposal_count_delta_pct": 8.837970540098205,
+    "mean_post_first_delta_s": 1.6301251116674393,
+    "proposal_count_contribution_s": 1.8184269716900445,
+    "request_time_per_proposal_contribution_s": -0.18830186002260604,
+    "wall_delta_s": 9.175758779980242,
+    "wall_contributions_s": {
+      "ttft": 1.6589771811839369,
+      "proposal_count": 7.677071061393026,
+      "request_time_per_proposal": -0.7949765280056771,
+      "inflight": 0.6346870654089675
+    },
+    "candidate_deadline": {
+      "target_tok_s": 456.0,
+      "target_wall_s": 107.78947368421052,
+      "remaining_wall_s": 2.031434195759516,
+      "late_by_request_id_s": {
+        "46": 2.031434195759516
+      },
+      "first12_first_sse_s": 12.092408069991507,
+      "rolling_s": 79.35663013998419,
+      "rolling_pending_sse_gap_s": 30.535679679829627,
+      "rolling_idle_slot_s": 0.11752861004788429,
+      "tail_one_inflight_s": 2.308733560028486,
+      "tail_two_inflight_s": 2.447029249975458,
+      "tail_at_most_five_s": 5.570572530035861,
+      "required_rolling_only_reduction_pct": 2.55987961204513,
+      "required_early_fill_only_reduction_pct": 16.799252754302252,
+      "required_tail_at_most_five_only_reduction_pct": 36.46724254654734
+    },
+    "phase_delta_s": {
+      "before_first": 0.03321019990835339,
+      "fill_initial_12": 0.2053431300446391,
+      "steady_admissions": 4.400576989981346,
+      "last_post_to_last_first": 0.5364877199754119,
+      "drain": 4.000140740070492
+    }
+  }
+}

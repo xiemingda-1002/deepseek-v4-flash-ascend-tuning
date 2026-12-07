@@ -30,4 +30,4 @@ DP1 中，已经排入混合步的 Decode 需等同一步的长 Prefill 完成�
 
 GLM 调优中的 KPool 减少候选归并的思路用于 DeepSeek QLI512，C75 小形状加法也按 DeepSeek 的实际图档和布局验证。固定专家布局在留出样本中增加最忙 rank 的行数，未选入交付。0.26rc2 的 R17、R20、R32 分别涉及 KV 写回、旧 DSA-CP 的通信重叠和多 DP 等长分支，适用性需按旧基线核对。
 
-[源码与补丁索引](https://github.com/xiemingda-1002/deepseek-v4-flash-ascend-deploy/tree/main/patches)
+[源码与补丁索引](deployment/patches/)

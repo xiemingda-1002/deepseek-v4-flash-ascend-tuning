@@ -1,0 +1,5 @@
+﻿场景,vLLM-Ascend,并行与草拟,AISBench 最好输出 tok/s,Sibyl 输出 tok/s,相对 Sibyl 提升,FlashComm1,服务端批 token 上限,KV 页数,主要优化,正式计分条件
+32K 关缓存,0.32 Nightly 87bcf5b,DP1TP8 / DSpark7 / draft ACLGraph,333.4346,329.83,+1.09%,开,17408,34280,21 层 C4 G8、冷 32K 尾块合并、pre-HC 短视图,新服务 seed 8 热身，seed 1 正式，第二次成品直启
+64K 关缓存,0.32 Nightly 87bcf5b,DP1TP8 / DSpark7 / draft ACLGraph,194.9021,187.67,+3.85%,开,16640,34484,21 层 C4 G8、固定 Prefill 预算、KV 256B 对齐,新服务 seed 8 热身，seed 1 正式，原生 stock 臂
+32K 开缓存,0.32 Nightly 87bcf5b,DP1TP8 / DSpark7 / draft ACLGraph,632.0713,630.62,+0.23%,关,16384,37428,QLI512、pre-HC 短视图、三档 DFlash 启动预编译、C75＋SWA Q88/Q96 FULL,无公共预热前置轮后重置前缀，单独预热后正式计分
+64K 开缓存,0.32 Nightly 87bcf5b,DP1TP8 / DSpark7 / draft ACLGraph,461.0669,456.00,+1.11%,开,16384,36916,pre-HC 短视图、143 项 Triton 种子,新服务仅预热公共前缀，再运行正式轮
