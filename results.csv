@@ -1,0 +1,5 @@
+experiment,input_tokens,output_tokens,off_tok_s,active_tok_s,target_tok_s
+initial,32768,49152,636.6532,609.0409,630.62
+initial,65536,49152,436.2715,488.3693,456.00
+fixed-compile-seed,32768,49152,598.3689,609.0362,630.62
+fixed-compile-seed,65536,49152,443.6027,447.5650,456.00
