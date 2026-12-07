@@ -1,0 +1,42 @@
+--- a/vllm_ascend/ops/register_custom_ops.py
++++ b/vllm_ascend/ops/register_custom_ops.py
+@@ -19,6 +19,21 @@
+ from vllm_ascend.utils import enable_sp_by_pass, is_vl_model
+ 
+ 
++def _dp_layout_is_identity(
++    total_rows: int, num_tokens_across_dp_cpu: torch.Tensor, dp_size: int
++) -> bool:
++    """Return true only when the existing reorder loop is an exact identity."""
++    padded_length = _EXTRA_CTX.padded_length
++    sizes = num_tokens_across_dp_cpu.tolist()
++    if len(sizes) != dp_size or not sizes:
++        return False
++    if sizes[0] != padded_length:
++        return False
++    if total_rows != dp_size * padded_length:
++        return False
++    return all(size == padded_length for size in sizes)
++
++
+ def _maybe_chunk_residual_impl(x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+     try:
+         get_forward_context()
+@@ -56,6 +71,8 @@
+                 return x
+             # unpad
+             num_tokens_across_dp_cpu = dp_metadata.num_tokens_across_dp_cpu
++            if _dp_layout_is_identity(x.shape[0], num_tokens_across_dp_cpu, get_dp_group().world_size):
++                return x
+             result = torch.empty((num_tokens_across_dp_cpu.sum(), *x.shape[1:]), device=x.device, dtype=x.dtype)
+             dp_size = get_dp_group().world_size
+             x = x.view(dp_size, _EXTRA_CTX.padded_length, *x.shape[1:])
+@@ -94,6 +111,8 @@
+         # padding
+         dp_size = get_dp_group().world_size
+         num_tokens_across_dp_cpu = get_forward_context().dp_metadata.num_tokens_across_dp_cpu
++        if _dp_layout_is_identity(x.shape[0], num_tokens_across_dp_cpu, dp_size):
++            return get_ep_group().reduce_scatter(x.view(-1, *x.shape[1:]), 0)
+         padded_x = torch.empty((dp_size, _EXTRA_CTX.padded_length, *x.shape[1:]), device=x.device, dtype=x.dtype)
+         offset = 0
+         for idx in range(dp_size):

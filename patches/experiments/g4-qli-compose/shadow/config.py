@@ -1,0 +1,4 @@
+PAGES = 37428
+SUBGROUP = 96
+ROWS = (8355, 8363)
+LAYERS = tuple(range(2, 43, 2))

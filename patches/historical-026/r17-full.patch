@@ -1,0 +1,2698 @@
+diff --git a/csrc/build_aclnn.sh b/csrc/build_aclnn.sh
+index 1fbf3cc2..5e81443a 100755
+--- a/csrc/build_aclnn.sh
++++ b/csrc/build_aclnn.sh
+@@ -97,6 +97,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
+ 
+     CUSTOM_OPS_ARRAY=(
+         "scatter_nd_update_v2"
++        "scatter_nd_update_sk"
+         "moe_grouped_matmul"
+         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
+         "lightning_indexer"
+@@ -147,6 +148,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
+ 
+     CUSTOM_OPS_ARRAY=(
+         "scatter_nd_update_v2"
++        "scatter_nd_update_sk"
+         "grouped_matmul_swiglu_quant_weight_nz_tensor_list"
+         "lightning_indexer"
+         "sparse_flash_attention"
+diff --git a/csrc/moe/scatter_nd_update_sk/CMakeLists.txt b/csrc/moe/scatter_nd_update_sk/CMakeLists.txt
+new file mode 100644
+index 00000000..8a88221a
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/CMakeLists.txt
+@@ -0,0 +1,19 @@
++#
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++#/
++
++file(GLOB CURRENT_DIRS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/*)
++if(NOT ENABLE_TEST AND NOT BENCHMARK)
++    list(REMOVE_ITEM CURRENT_DIRS tests)
++endif()
++foreach(SUB_DIR ${CURRENT_DIRS})
++    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${SUB_DIR}/CMakeLists.txt")
++        add_subdirectory(${SUB_DIR})
++    endif()
++endforeach()
+diff --git a/csrc/moe/scatter_nd_update_sk/op_host/CMakeLists.txt b/csrc/moe/scatter_nd_update_sk/op_host/CMakeLists.txt
+new file mode 100644
+index 00000000..89e03db8
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_host/CMakeLists.txt
+@@ -0,0 +1,26 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd.
++# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++# CANN Open Software License Agreement Version 2.0 (the "License").
++# Please refer to the License for details. You may not use this file except in compliance with the License.
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++# See LICENSE in the root of the software repository for the full text of the License.
++#/
++
++add_op_to_compiled_list()
++
++if (BUILD_OPEN_PROJECT)
++    target_sources(op_host_aclnnExc PRIVATE
++        scatter_nd_update_sk_def.cpp
++    )
++endif()
++
++add_ops_compile_options(
++    OP_NAME ScatterNdUpdateSk
++    OPTIONS --cce-auto-sync=on
++            -Wno-deprecated-declarations
++)
++
++if (NOT BUILD_OPS_RTY_KERNEL)
++    add_modules_sources(OPTYPE scatter_nd_update_sk ACLNNTYPE aclnn_exclude)
++endif()
+diff --git a/csrc/moe/scatter_nd_update_sk/op_host/op_api/aclnn_scatter_nd_update_sk.cpp b/csrc/moe/scatter_nd_update_sk/op_host/op_api/aclnn_scatter_nd_update_sk.cpp
+new file mode 100644
+index 00000000..0dc1f71b
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_host/op_api/aclnn_scatter_nd_update_sk.cpp
+@@ -0,0 +1,122 @@
++/**
++ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file aclnn_scatter_nd_update_sk.cpp
++ * \brief
++ */
++
++#include "aclnn_scatter_nd_update_sk.h"
++#include "scatter_nd_update_sk.h"
++#include "aclnn_kernels/contiguous.h"
++#include "aclnn_kernels/common/op_error_check.h"
++#include "opdev/make_op_executor.h"
++#include "opdev/platform.h"
++#include "opdev/op_dfx.h"
++#include "opdev/op_executor.h"
++
++using namespace op;
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// arch22 (910b/910_93) 所支持的 var/updates dtype，与 OpDef 保持一致
++static const std::initializer_list<op::DataType> VAR_DTYPE_SUPPORT_LIST = {
++    op::DataType::DT_FLOAT, op::DataType::DT_FLOAT16, op::DataType::DT_BOOL, op::DataType::DT_BF16,
++    op::DataType::DT_INT64, op::DataType::DT_INT8,    op::DataType::DT_INT32, op::DataType::DT_INT16};
++
++static const std::initializer_list<op::DataType> INDEX_DTYPE_SUPPORT_LIST = {op::DataType::DT_INT64,
++                                                                             op::DataType::DT_INT32};
++
++static bool CheckNotNull(aclTensor* varRef, const aclTensor* indices, const aclTensor* updates)
++{
++    OP_CHECK_NULL(varRef, return false);
++    OP_CHECK_NULL(indices, return false);
++    OP_CHECK_NULL(updates, return false);
++    return true;
++}
++
++static bool CheckDtypeValid(aclTensor* varRef, const aclTensor* indices, const aclTensor* updates)
++{
++    // 检查varRef的数据类型是否在算子的支持列表内
++    OP_CHECK_DTYPE_NOT_SUPPORT(varRef, VAR_DTYPE_SUPPORT_LIST, return false);
++    // 检查indices的数据类型是否在算子的支持列表内
++    OP_CHECK_DTYPE_NOT_SUPPORT(indices, INDEX_DTYPE_SUPPORT_LIST, return false);
++    // varRef和updates的数据类型要一致
++    if (varRef->GetDataType() != updates->GetDataType()) {
++        OP_LOGE(ACLNN_ERR_PARAM_INVALID, "updates dtype %s should be same with varRef dtype %s.",
++                op::ToString(updates->GetDataType()).GetString(), op::ToString(varRef->GetDataType()).GetString());
++        return false;
++    }
++    return true;
++}
++
++static aclnnStatus CheckParams(aclTensor* varRef, const aclTensor* indices, const aclTensor* updates)
++{
++    // 1. 检查参数是否为空指针
++    CHECK_RET(CheckNotNull(varRef, indices, updates), ACLNN_ERR_PARAM_NULLPTR);
++
++    // 2. 检查输入的数据类型是否在API支持的数据类型范围之内
++    CHECK_RET(CheckDtypeValid(varRef, indices, updates), ACLNN_ERR_PARAM_INVALID);
++
++    return ACLNN_SUCCESS;
++}
++
++aclnnStatus aclnnScatterNdUpdateSkGetWorkspaceSize(aclTensor* varRef, const aclTensor* indices,
++                                                   const aclTensor* updates, const aclIntArray* strides,
++                                                   uint64_t* workspaceSize, aclOpExecutor** executor)
++{
++    L2_DFX_PHASE_1(aclnnScatterNdUpdateSk, DFX_IN(varRef, indices, updates), DFX_OUT(varRef));
++
++    // 固定写法，创建OpExecutor
++    auto uniqueExecutor = CREATE_EXECUTOR();
++    CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
++
++    // 固定写法，参数检查
++    auto ret = CheckParams(varRef, indices, updates);
++    CHECK_RET(ret == ACLNN_SUCCESS, ret);
++
++    if (varRef->IsEmpty() || indices->IsEmpty() || updates->IsEmpty()) {
++        *workspaceSize = 0;
++        uniqueExecutor.ReleaseTo(executor);
++        return ACLNN_SUCCESS;
++    }
++
++    // kernel直接原地更新varRef，通过 strides 属性处理非连续（首轴可非连续），无需对 varRef 做 Contiguous
++    varRef->SetStorageShape(varRef->GetViewShape());
++    // 将输入indices转换成连续的tensor
++    auto indicesContiguous = l0op::Contiguous(indices, uniqueExecutor.get());
++    CHECK_RET(indicesContiguous != nullptr, ACLNN_ERR_INNER_NULLPTR);
++    // 将输入updates转换成连续的tensor
++    auto updatesContiguous = l0op::Contiguous(updates, uniqueExecutor.get());
++    CHECK_RET(updatesContiguous != nullptr, ACLNN_ERR_INNER_NULLPTR);
++
++    // 执行L0算子 (kernel直接原地更新varRef)
++    auto scatterUpdateRes =
++        l0op::ScatterNdUpdateSk(varRef, indicesContiguous, updatesContiguous, strides, false, uniqueExecutor.get());
++    CHECK_RET(scatterUpdateRes != nullptr, ACLNN_ERR_INNER_NULLPTR);
++
++    // 获取计算过程中需要使用的workspace大小
++    *workspaceSize = uniqueExecutor->GetWorkspaceSize();
++    uniqueExecutor.ReleaseTo(executor);
++    return ACLNN_SUCCESS;
++}
++
++aclnnStatus aclnnScatterNdUpdateSk(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
++                                   aclrtStream stream)
++{
++    L2_DFX_PHASE_2(aclnnScatterNdUpdateSk);
++    // 固定写法，调用框架能力，完成计算
++    return CommonOpExecutorRun(workspace, workspaceSize, executor, stream);
++}
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/csrc/moe/scatter_nd_update_sk/op_host/op_api/aclnn_scatter_nd_update_sk.h b/csrc/moe/scatter_nd_update_sk/op_host/op_api/aclnn_scatter_nd_update_sk.h
+new file mode 100644
+index 00000000..b23ab8e5
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_host/op_api/aclnn_scatter_nd_update_sk.h
+@@ -0,0 +1,57 @@
++/**
++ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++#ifndef OP_API_INC_SCATTER_ND_UPDATE_SK_H_
++#define OP_API_INC_SCATTER_ND_UPDATE_SK_H_
++
++#include "aclnn/aclnn_base.h"
++#include "aclnn_util.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief aclnnScatterNdUpdateSk的第一段接口，根据具体的计算流程，计算workspace大小。
++ * @domain aclnnop_ops_infer
++ * @domain aclnnop_ops_train
++ * 算子功能： 将tensor updates中的值按指定的索引indices逐个更新tensor var中的值。
++ * @param [in] varRef: npu device侧的aclTensor, 数据类型支持FLOAT16, FLOAT, BFLOAT16, BOOL, INT64, INT32, INT16,
++ * INT8，数据格式支持ND。
++ * @param [in] indices: npu device侧的aclTensor，数据类型支持INT32, INT64类型，数据格式支持ND。
++ * @param [in] updates: npu device侧的aclTensor，数据类型支持FLOAT16, FLOAT, BFLOAT16, BOOL, INT64, INT32, INT16,
++ * INT8，数据格式支持ND。
++ * @param [in] strides: var各轴的stride数组（首轴可能非连续）。
++ * @param [out] workspaceSize: 返回用户需要在npu device侧申请的workspace大小。
++ * @param [out] executor: 返回op执行器，包含算子计算流程。
++ * @return aclnnStatus: 返回状态码
++ */
++ACLNN_API aclnnStatus aclnnScatterNdUpdateSkGetWorkspaceSize(aclTensor* varRef, const aclTensor* indices,
++                                                             const aclTensor* updates, const aclIntArray* strides,
++                                                             uint64_t* workspaceSize, aclOpExecutor** executor);
++
++/**
++ * @brief: aclnnScatterNdUpdateSk的第二段接口，用于执行计算
++ * @domain aclnnop_ops_infer
++ * @domain aclnnop_ops_train
++ * 算子功能： 将tensor updates中的值按指定的索引indices逐个更新tensor var中的值。
++ * @param [in] workspace: 在npu device侧申请的workspace内存起址。
++ * @param [in] workspaceSize: 在npu device侧申请的workspace大小，由第一段接口aclnnScatterNdUpdateSkGetWorkspaceSize获取。
++ * @param [in] stream: acl stream流。
++ * @param [in] executor: op执行器，包含了算子计算流程。
++ * @return aclnnStatus: 返回状态码。
++ */
++ACLNN_API aclnnStatus aclnnScatterNdUpdateSk(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
++                                             aclrtStream stream);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif // OP_API_INC_SCATTER_ND_UPDATE_SK_H_
+diff --git a/csrc/moe/scatter_nd_update_sk/op_host/op_api/scatter_nd_update_sk.cpp b/csrc/moe/scatter_nd_update_sk/op_host/op_api/scatter_nd_update_sk.cpp
+new file mode 100644
+index 00000000..b8ed3e4d
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_host/op_api/scatter_nd_update_sk.cpp
+@@ -0,0 +1,44 @@
++/**
++ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++/*!
++ * \file scatter_nd_update_sk.cpp
++ * \brief
++ */
++
++#include "scatter_nd_update_sk.h"
++#include "opdev/make_op_executor.h"
++#include "opdev/op_dfx.h"
++#include "opdev/op_log.h"
++#include "opdev/op_def.h"
++#include "opdev/op_executor.h"
++#include "aclnn_kernels/common/op_error_check.h"
++
++using namespace op;
++namespace l0op {
++OP_TYPE_REGISTER(ScatterNdUpdateSk);
++
++// AiCore的执行逻辑 (arch22: 910b/910_93)
++inline static const aclTensor* ScatterNdUpdateSkAiCore(const aclTensor* self, const aclTensor* indices,
++                                                       const aclTensor* updates, const aclIntArray* strides,
++                                                       bool use_locking, aclOpExecutor* executor)
++{
++    L0_DFX(ScatterNdUpdateSkAiCore, self, indices, updates);
++    auto retAicore = ADD_TO_LAUNCHER_LIST_AICORE(ScatterNdUpdateSk, OP_INPUT(self, indices, updates),
++                                                 OP_OUTPUT(self), OP_ATTR(strides, use_locking));
++    CHECK_RET(retAicore == ACLNN_SUCCESS, nullptr);
++    return self;
++}
++
++const aclTensor* ScatterNdUpdateSk(const aclTensor* self, const aclTensor* indices, const aclTensor* updates,
++                                   const aclIntArray* strides, bool use_locking, aclOpExecutor* executor)
++{
++    return ScatterNdUpdateSkAiCore(self, indices, updates, strides, use_locking, executor);
++}
++} // namespace l0op
+diff --git a/csrc/moe/scatter_nd_update_sk/op_host/op_api/scatter_nd_update_sk.h b/csrc/moe/scatter_nd_update_sk/op_host/op_api/scatter_nd_update_sk.h
+new file mode 100644
+index 00000000..e5371885
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_host/op_api/scatter_nd_update_sk.h
+@@ -0,0 +1,24 @@
++/**
++ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++/*!
++ * \file scatter_nd_update_sk.h
++ * \brief
++ */
++#ifndef OP_API_INC_LEVEL0_OP_SCATTER_ND_UPDATE_SK_OP_H_
++#define OP_API_INC_LEVEL0_OP_SCATTER_ND_UPDATE_SK_OP_H_
++
++#include "opdev/op_executor.h"
++
++namespace l0op {
++const aclTensor* ScatterNdUpdateSk(const aclTensor* self, const aclTensor* indices, const aclTensor* updates,
++                                   const aclIntArray* strides, bool use_locking, aclOpExecutor* executor);
++} // namespace l0op
++
++#endif // OP_API_INC_LEVEL0_OP_SCATTER_ND_UPDATE_SK_OP_H_
+diff --git a/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_def.cpp b/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_def.cpp
+new file mode 100644
+index 00000000..31dda515
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_def.cpp
+@@ -0,0 +1,147 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++/*!
++ * \file scatter_nd_update.cpp
++ * \brief ScatterNdUpdate ophost
++ */
++#include "register/op_def_registry.h"
++
++namespace ops {
++class ScatterNdUpdateSk : public OpDef {
++public:
++    explicit ScatterNdUpdateSk(const char* name) : OpDef(name)
++    {
++        this->Input("var")
++            .ParamType(REQUIRED)
++            .DataType({ge::DT_INT64, ge::DT_INT8,        ge::DT_FLOAT,         ge::DT_FLOAT16,  ge::DT_BF16,
++                       ge::DT_BOOL,  ge::DT_FLOAT8_E5M2, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_UINT8,
++                       ge::DT_INT64, ge::DT_INT8,        ge::DT_FLOAT,         ge::DT_FLOAT16,  ge::DT_BF16,
++                       ge::DT_BOOL,  ge::DT_FLOAT8_E5M2, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_UINT8})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND});
++        this->Input("indices")
++            .ParamType(REQUIRED)
++            .DataType({ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64,
++                       ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32,
++                       ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND});
++        this->Input("updates")
++            .ParamType(REQUIRED)
++            .DataType({ge::DT_INT64, ge::DT_INT8,        ge::DT_FLOAT,         ge::DT_FLOAT16,  ge::DT_BF16,
++                       ge::DT_BOOL,  ge::DT_FLOAT8_E5M2, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_UINT8,
++                       ge::DT_INT64, ge::DT_INT8,        ge::DT_FLOAT,         ge::DT_FLOAT16,  ge::DT_BF16,
++                       ge::DT_BOOL,  ge::DT_FLOAT8_E5M2, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_UINT8})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND});
++        this->Output("var")
++            .ParamType(REQUIRED)
++            .DataType({ge::DT_INT64, ge::DT_INT8,        ge::DT_FLOAT,         ge::DT_FLOAT16,  ge::DT_BF16,
++                       ge::DT_BOOL,  ge::DT_FLOAT8_E5M2, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_UINT8,
++                       ge::DT_INT64, ge::DT_INT8,        ge::DT_FLOAT,         ge::DT_FLOAT16,  ge::DT_BF16,
++                       ge::DT_BOOL,  ge::DT_FLOAT8_E5M2, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_UINT8})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND});
++        // Explicit strides of var axes (the first axis may be non-contiguous),
++        // passed through from var.strides() by the torch binding.
++        // NOTE: the attr declaration order must match the launcher's
++        // OP_ATTR(strides, use_locking) order; otherwise the aclop dump
++        // (static_kernel_compile) reads attrs by def order with mismatched
++        // types and segfaults.
++        this->Attr("strides").AttrType(REQUIRED).ListInt();
++        this->Attr("use_locking").AttrType(OPTIONAL).Bool(false);
++
++        OpAICoreConfig aicoreConfigArch22;
++        aicoreConfigArch22.Input("var")
++            .ParamType(REQUIRED)
++            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_BOOL, ge::DT_INT64, ge::DT_INT32, ge::DT_INT16,
++                       ge::DT_INT8, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_BOOL, ge::DT_INT64, ge::DT_INT32,
++                       ge::DT_INT16, ge::DT_INT8})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND});
++        aicoreConfigArch22.Input("indices")
++            .ParamType(REQUIRED)
++            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32,
++                       ge::DT_INT32, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64,
++                       ge::DT_INT64, ge::DT_INT64})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND});
++        aicoreConfigArch22.Input("updates")
++            .ParamType(REQUIRED)
++            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_BOOL, ge::DT_INT64, ge::DT_INT32, ge::DT_INT16,
++                       ge::DT_INT8, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_BOOL, ge::DT_INT64, ge::DT_INT32,
++                       ge::DT_INT16, ge::DT_INT8})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND});
++        aicoreConfigArch22.Output("var")
++            .ParamType(REQUIRED)
++            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_BOOL, ge::DT_INT64, ge::DT_INT32, ge::DT_INT16,
++                       ge::DT_INT8, ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_BOOL, ge::DT_INT64, ge::DT_INT32,
++                       ge::DT_INT16, ge::DT_INT8})
++            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                     ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
++            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND,
++                                 ge::FORMAT_ND});
++        aicoreConfigArch22.DynamicCompileStaticFlag(true)
++            .DynamicFormatFlag(true)
++            .DynamicRankSupportFlag(true)
++            .DynamicShapeSupportFlag(true)
++            .NeedCheckSupportFlag(false)
++            .PrecisionReduceFlag(true)
++            .ExtendCfgInfo("opFile.value", "scatter_nd_update_sk");
++        this->AICore().AddConfig("ascend910b", aicoreConfigArch22);
++        this->AICore().AddConfig("ascend910_93", aicoreConfigArch22);
++    }
++};
++
++OP_ADD(ScatterNdUpdateSk);
++} // namespace ops
+diff --git a/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_infershape.cpp b/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_infershape.cpp
+new file mode 100644
+index 00000000..ba0bd521
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_infershape.cpp
+@@ -0,0 +1,59 @@
++/**
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++/*!
++ * \file scatter_nd_update_infershape.cpp
++ * \brief ScatterNdUpdate InferShape RT2.0 implementation
++ */
++
++#include "register/op_impl_registry.h"
++#include "util/shape_util.h"
++#include "log/log.h"
++
++using namespace ge;
++namespace ops {
++static constexpr size_t SC_IN_VAR_IDX = 0;
++static constexpr size_t SC_OUT_VAR_IDX = 0;
++
++graphStatus InferDataType4ScatterNdUpdateSk(gert::InferDataTypeContext* context)
++{
++    OP_LOGD(context->GetNodeName(), "InferDataType4ScatterNdUpdateSk enter");
++    auto input_x_dtype = context->GetInputDataType(0);
++    context->SetOutputDataType(0, input_x_dtype);
++    OP_LOGD(context->GetNodeName(), "InferDataType4ScatterNdUpdateSk end");
++    return GRAPH_SUCCESS;
++}
++
++static ge::graphStatus InferShape4ScatterNdUpdateSk(gert::InferShapeContext* context)
++{
++    OP_LOGD(context->GetNodeName(), "Begin to do ScatterNdUpdate Infershape.");
++    const gert::Shape* var_shape = context->GetInputShape(SC_IN_VAR_IDX);
++    OP_CHECK_NULL_WITH_CONTEXT(context, var_shape);
++
++    gert::Shape* output_shape = context->GetOutputShape(SC_OUT_VAR_IDX);
++    OP_CHECK_NULL_WITH_CONTEXT(context, output_shape);
++
++    if (Ops::Base::IsUnknownRank(*var_shape)) {
++        OP_LOGD(context->GetNodeName(), "input shape is UnknownRank, set output shape to (-2, )");
++        Ops::Base::SetUnknownRank(*output_shape);
++        return ge::GRAPH_SUCCESS;
++    }
++
++    *output_shape = *var_shape;
++
++    OP_LOGD(context->GetNodeName(), "output_shape = %s.", Ops::Base::ToString(*output_shape).c_str());
++    OP_LOGD(context->GetNodeName(), "End to do ScatterNdUpdate Infershape.");
++
++    return ge::GRAPH_SUCCESS;
++}
++
++// register infershape for ScatterNdUpdateSk op
++IMPL_OP(ScatterNdUpdateSk).InferShape(InferShape4ScatterNdUpdateSk).InferDataType(InferDataType4ScatterNdUpdateSk);
++
++} // namespace ops
+diff --git a/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_tiling.cpp b/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_tiling.cpp
+new file mode 100644
+index 00000000..18bc20c8
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_tiling.cpp
+@@ -0,0 +1,540 @@
++/**
++ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file scatter_nd_update_tiling.cpp
++ * \brief scatter_nd_update arch22 tiling implementation
++ */
++
++#include "log/log.h"
++#include "platform/platform_info.h"
++#include "tiling/tiling_api.h"
++#include "register/op_impl_registry.h"
++#include "scatter_nd_update_sk_tiling.h"
++
++namespace optiling {
++constexpr uint64_t MAX_DIM_NUM = 8;
++constexpr uint64_t MAX_LENGTH_INT32 = (1LL << 31) - 1;
++constexpr uint64_t MAX_FLOAT_EXPRESS_INT32 = (1LL << 24) - 1;
++constexpr uint64_t SORT_USE_GM_NUM = 2;
++constexpr uint64_t SORT_BLOCK_LENGTH = 4096;
++constexpr uint64_t GATHER_USE_NUM = 2;
++constexpr uint64_t ALIGNED_NUM = 8;
++constexpr uint64_t ALIGNED_SIZE = 32;
++constexpr uint64_t HP_INDEX_TILE_MAX = 4096;
++constexpr uint64_t HP_INDEX_TILE_ALIGN = 32;
++constexpr uint64_t HP_UPDATE_UB_RATIO = 2;
++constexpr uint64_t HP_DOUBLE_BUFFER = 2;
++constexpr uint64_t HP_ROWS_PER_BATCH_MAX = 256;
++constexpr uint64_t INDEX_TYPE_INT32 = 1;
++constexpr uint64_t INDEX_TYPE_INT64 = 2;
++constexpr uint64_t INDEX_TYPE_INT64_LARGE = 3;
++constexpr uint64_t INT64_TO_INT_SIZE_RATIO = 2;
++constexpr uint64_t TILING_KEY_BASE = 10;
++constexpr uint64_t LINEAR_INDEX_COEFF_OFFSET = 3;
++constexpr uint64_t DTYPE_SIZE_BF16 = 2;
++constexpr uint64_t DTYPE_SIZE_FP16 = 2;
++constexpr uint64_t DTYPE_SIZE_BOOL = 1;
++constexpr uint64_t ATTR_STRIDE = 0;
++constexpr uint64_t DIM_0 = 0;
++
++inline void ScatterNdUpdateSkArch22Tiling::SetTilingKeyMode()
++{
++    // tilingKey: indexType * 10 + sortFlag (indexType: 1=int32, 2=int64(cast), 3=int64(large))
++    uint64_t indexType;
++    if (!isInt64Indices_) {
++        indexType = INDEX_TYPE_INT32;
++    } else if (needLargeIndexKernel_) {
++        indexType = INDEX_TYPE_INT64_LARGE;
++    } else {
++        indexType = INDEX_TYPE_INT64;
++    }
++    uint64_t sortFlag;
++    if (indexType == INDEX_TYPE_INT64_LARGE) {
++        sortFlag = 0;
++    } else {
++        sortFlag = isSort_ ? 1 : 0;
++    }
++    tilingKey_ = indexType * TILING_KEY_BASE + sortFlag;
++
++    tilingContext_->SetTilingKey(tilingKey_);
++}
++
++inline bool ScatterNdUpdateSkArch22Tiling::IsLinearIndex(uint64_t totalLength) const
++{
++    return totalLength <= MAX_LENGTH_INT32;
++}
++
++inline bool ScatterNdUpdateSkArch22Tiling::IsSort(uint64_t totalLength) const
++{
++    return totalLength <= MAX_FLOAT_EXPRESS_INT32;
++}
++
++inline void ScatterNdUpdateSkArch22Tiling::Tiling4LinearIndex(uint64_t indexRow, uint64_t indexDim)
++{
++    // 注意：torch_npu 环境下 aclTensor 的 originShape 来自 1-D storageDims（storage.nbytes/itemsize），
++    // aclnn 层已通过 SetStorageShape(viewShape) 修正 storageShape，故此处必须读 GetStorageShape()
++    // （与 scatter_nd_update_asc 一致），否则 var 会被解析成 1-D 扁平形状导致 scatterLength=1。
++    auto varRefShape = tilingContext_->GetInputShape(0)->GetStorageShape();
++    uint64_t strides = 1;
++    for (int64_t i = indexDim - 1; i >= 0; --i) {
++        indicesMask_[i] = strides;
++        strides *= varRefShape.GetDim(i);
++    }
++    uint64_t coeff;
++    if (isInt64Indices_) {
++        coeff = INT64_TO_INT_SIZE_RATIO * indexDim + LINEAR_INDEX_COEFF_OFFSET;
++    } else {
++        coeff = indexDim + LINEAR_INDEX_COEFF_OFFSET;
++    }
++    uint64_t maxBlockLength = ubSize_ / coeff / sizeof(int);
++    blockLength_ = (maxBlockLength / ALIGNED_SIZE) * ALIGNED_SIZE;
++    blockLength_ = std::min(blockLength_, static_cast<uint64_t>(SORT_BLOCK_LENGTH));
++    if (blockLength_ == 0) {
++        blockLength_ = ALIGNED_SIZE;
++    }
++    blockNum_ = indexRow / blockLength_;
++    blockRemainLength_ = indexRow % blockLength_;
++
++    if (blockNum_ == 0) {
++        tailBlockNum_ = 0;
++        frontBlockNum_ = 0;
++        frontCoreNum_ = 1;
++        tailCoreNum_ = 0;
++    } else {
++        tailBlockNum_ = blockNum_ / coreNum_;
++        frontBlockNum_ = tailBlockNum_ + 1;
++        frontCoreNum_ = blockNum_ % coreNum_;
++        tailCoreNum_ = tailBlockNum_ == 0 ? 0 : coreNum_ - frontCoreNum_;
++    }
++}
++
++inline void ScatterNdUpdateSkArch22Tiling::Tiling4Scatter(uint64_t totalLength)
++{
++    uint64_t scatterAlignNum = ALIGNED_SIZE / dataTypeSize_;
++    tailRow_ = totalLength / coreNum_;
++    frontRow_ = tailRow_ + 1;
++    frontNum_ = totalLength % coreNum_;
++    tailNum_ = tailRow_ == 0 ? 0 : coreNum_ - frontNum_;
++    ubLengthForUpdates_ = ((ubSize_ - SORT_BLOCK_LENGTH * SORT_USE_GM_NUM * sizeof(int)) / ALIGNED_SIZE *
++                           ALIGNED_SIZE) /
++                          dataTypeSize_;
++    scatterAlignLength_ = (scatterLength_ + scatterAlignNum - 1) & ~(scatterAlignNum - 1);
++    formDim_ = scatterAlignLength_ / ubLengthForUpdates_;
++
++    scatterTileLength_ = std::min(scatterLength_, ubLengthForUpdates_);
++    if (scatterTileLength_ == 0) {
++        scatterTileLength_ = 1;
++    }
++    scatterTileNum_ = (scatterLength_ + scatterTileLength_ - 1) / scatterTileLength_;
++    scatterTileTail_ = scatterLength_ - (scatterTileNum_ - 1) * scatterTileLength_;
++    scatterTileAlignLength_ = (scatterTileLength_ + scatterAlignNum - 1) & ~(scatterAlignNum - 1);
++
++    if (scatterTileNum_ > 1) {
++        copyRow_ = 1;
++    } else {
++        copyRow_ = formDim_ == 0 ? ubLengthForUpdates_ / scatterAlignLength_ : 1;
++    }
++}
++
++inline uint64_t ScatterNdUpdateSkArch22Tiling::Tiling4HpScatterShape()
++{
++    uint64_t kMaxUpdateUbBytes = ubSize_ / HP_UPDATE_UB_RATIO;
++    uint64_t fullRowBytes = scatterLength_ * dataTypeSize_;
++    uint64_t updateUbBytes = 0;
++    if (dataTypeSize_ == 0) {
++        hpScatterTileLength_ = 1;
++        hpRowBytesAligned_ = ALIGNED_SIZE;
++        hpRowsPerBatch_ = 1;
++        updateUbBytes = ALIGNED_SIZE;
++    } else if (HP_DOUBLE_BUFFER * fullRowBytes <= kMaxUpdateUbBytes) {
++        hpScatterTileLength_ = scatterLength_ == 0 ? 1 : scatterLength_;
++        uint64_t rowBytes = hpScatterTileLength_ * dataTypeSize_;
++        hpRowBytesAligned_ = (rowBytes + ALIGNED_SIZE - 1) & ~(ALIGNED_SIZE - 1);
++        if (hpRowBytesAligned_ == 0)
++            hpRowBytesAligned_ = ALIGNED_SIZE;
++        uint64_t perBufBytes = kMaxUpdateUbBytes / HP_DOUBLE_BUFFER;
++        hpRowsPerBatch_ = perBufBytes / hpRowBytesAligned_;
++        if (hpRowsPerBatch_ > HP_ROWS_PER_BATCH_MAX)
++            hpRowsPerBatch_ = HP_ROWS_PER_BATCH_MAX;
++        if (hpRowsPerBatch_ == 0)
++            hpRowsPerBatch_ = 1;
++        updateUbBytes = HP_DOUBLE_BUFFER * hpRowsPerBatch_ * hpRowBytesAligned_;
++    } else {
++        updateUbBytes = (kMaxUpdateUbBytes / ALIGNED_SIZE) * ALIGNED_SIZE;
++        uint64_t bufBytes = updateUbBytes / HP_DOUBLE_BUFFER;
++        hpScatterTileLength_ = (bufBytes / dataTypeSize_ / ALIGNED_NUM) * ALIGNED_NUM;
++        if (hpScatterTileLength_ == 0) {
++            hpScatterTileLength_ = ALIGNED_NUM;
++        }
++        uint64_t sliceBytes = hpScatterTileLength_ * dataTypeSize_;
++        hpRowBytesAligned_ = (sliceBytes + ALIGNED_SIZE - 1) & ~(ALIGNED_SIZE - 1);
++        if (hpRowBytesAligned_ == 0)
++            hpRowBytesAligned_ = ALIGNED_SIZE;
++        hpRowsPerBatch_ = 1;
++    }
++    if (scatterLength_ == 0) {
++        hpScatterTileNum_ = 1;
++        hpScatterTileTail_ = 0;
++    } else {
++        hpScatterTileNum_ = (scatterLength_ + hpScatterTileLength_ - 1) / hpScatterTileLength_;
++        hpScatterTileTail_ = scatterLength_ - (hpScatterTileNum_ - 1) * hpScatterTileLength_;
++    }
++    if (hpScatterTileNum_ > 1) {
++        hpRowsPerBatch_ = 1;
++    }
++    return updateUbBytes;
++}
++
++inline void ScatterNdUpdateSkArch22Tiling::Tiling4HpIndexTile(uint64_t updateUbBytes)
++{
++    uint64_t ubForIndex = (ubSize_ > updateUbBytes) ? (ubSize_ - updateUbBytes) : 0;
++    uint64_t coeff;
++    if (isInt64Indices_) {
++        coeff = INT64_TO_INT_SIZE_RATIO * indexDim_ + LINEAR_INDEX_COEFF_OFFSET;
++    } else {
++        coeff = indexDim_ + LINEAR_INDEX_COEFF_OFFSET;
++    }
++    if (coeff == 0) {
++        coeff = 1;
++    }
++    uint64_t maxIndexTile = ubForIndex / coeff / sizeof(int);
++    hpIndexTileLength_ = (maxIndexTile / HP_INDEX_TILE_ALIGN) * HP_INDEX_TILE_ALIGN;
++    if (hpIndexTileLength_ > HP_INDEX_TILE_MAX) {
++        hpIndexTileLength_ = HP_INDEX_TILE_MAX;
++    }
++    if (hpIndexTileLength_ == 0) {
++        hpIndexTileLength_ = HP_INDEX_TILE_ALIGN;
++    }
++}
++
++inline void ScatterNdUpdateSkArch22Tiling::Tiling4HpCorePartition(uint64_t indexRow)
++{
++    hpCoreNum_ = std::min(coreNum_, indexRow);
++    if (hpCoreNum_ == 0) {
++        hpCoreNum_ = 1;
++    }
++    hpTailIndexNum_ = indexRow / hpCoreNum_;
++    hpFrontIndexNum_ = hpTailIndexNum_ + 1;
++    hpFrontCoreNum_ = indexRow % hpCoreNum_;
++    hpTailCoreNum_ = (hpTailIndexNum_ == 0) ? 0 : (hpCoreNum_ - hpFrontCoreNum_);
++}
++
++inline void ScatterNdUpdateSkArch22Tiling::Tiling4Hp(uint64_t indexRow)
++{
++    uint64_t updateUbBytes = Tiling4HpScatterShape();
++    Tiling4HpIndexTile(updateUbBytes);
++    Tiling4HpCorePartition(indexRow);
++}
++
++inline ge::graphStatus ScatterNdUpdateSkArch22Tiling::HandleViewStride()
++{
++    firstDimStrideRows_ = (indexDim_ > 1) ? indicesMask_[0] : 1;
++    uint64_t stride0Expected = scatterLength_ * firstDimStrideRows_;
++
++    // 默认按连续处理
++    isViewStride0_ = 0;
++    varStride0Elements_ = stride0Expected;
++
++    // 不依赖 GetInputStride：torch_npu 环境下 GE 不会把非连续切片的 stride 数组下传，
++    // GetInputStride 返回的 strideDimNum 为 0。故改为由 torch 侧显式传入 var.strides()
++    // 属性，tiling 从属性中读取真实 stride。
++    auto attrs = tilingContext_->GetAttrs();
++    auto stridesPtr = attrs->GetListInt(ATTR_STRIDE);
++    auto varShape = tilingContext_->GetInputShape(0)->GetStorageShape();
++    uint64_t varDimNum = varShape.GetDimNum();
++    if (stridesPtr != nullptr && stridesPtr->GetSize() == varDimNum) {
++        int64_t stride0 = stridesPtr->GetData()[DIM_0];
++
++        // 除被索引的前 indexDim 维外，其余轴必须连续（kernel 按整块展平拷贝，
++        // scatterLength = 后 (varDimNum_-indexDim_) 维乘积）。只有首轴可非连续。
++        // 对 var [d0, d1, ..., dk]，dim i (i>=indexDim_) 的连续期望 stride 为 var 第 i 维之后各维的乘积。
++        for (int64_t i = indexDim_; i < static_cast<int64_t>(varDimNum); ++i) {
++            int64_t expectedStride = 1;
++            for (int64_t j = i + 1; j < static_cast<int64_t>(varDimNum); ++j) {
++                expectedStride *= varShape.GetDim(j);
++            }
++            if (varShape.GetDim(i) > 1 && stridesPtr->GetData()[i] != expectedStride) {
++                OP_LOGE(tilingContext_->GetNodeName(),
++                        "var dim%ld must be contiguous, but got stride %ld, expected %ld. Only dim0 may be non-contiguous.",
++                        i, stridesPtr->GetData()[i], expectedStride);
++                return ge::GRAPH_FAILED;
++            }
++        }
++
++        // 仅当实际首轴 stride 严格大于连续期望时才判定为 view
++        if (static_cast<uint64_t>(stride0) > stride0Expected) {
++            isViewStride0_ = 1;
++            varStride0Elements_ = static_cast<uint64_t>(stride0);
++        }
++    }
++    return ge::GRAPH_SUCCESS;
++}
++
++inline void ScatterNdUpdateSkArch22Tiling::GetDtypeSize()
++{
++    uint64_t varDtype = tilingContext_->GetInputDesc(0)->GetDataType();
++    switch (varDtype) {
++        case ge::DT_FLOAT:
++            dataTypeSize_ = sizeof(float);
++            break;
++        case ge::DT_BF16:
++            dataTypeSize_ = DTYPE_SIZE_BF16;
++            break;
++        case ge::DT_FLOAT16:
++            dataTypeSize_ = DTYPE_SIZE_FP16;
++            break;
++        case ge::DT_BOOL:
++            dataTypeSize_ = DTYPE_SIZE_BOOL;
++            break;
++        case ge::DT_INT64:
++            dataTypeSize_ = sizeof(int64_t);
++            break;
++        case ge::DT_INT32:
++            dataTypeSize_ = sizeof(int32_t);
++            break;
++        case ge::DT_INT16:
++            dataTypeSize_ = sizeof(int16_t);
++            break;
++        case ge::DT_INT8:
++            dataTypeSize_ = sizeof(int8_t);
++            break;
++        default:
++            break;
++    }
++}
++
++ge::graphStatus ScatterNdUpdateSkArch22Tiling::SetKernelTiling()
++{
++    tilingContext_->SetBlockDim(coreNum_);
++    tilingData_.linearIndexTiling.set_indexDim(indexDim_);
++    tilingData_.linearIndexTiling.set_ubSize(ubSize_);
++    tilingData_.linearIndexTiling.set_indicesMask(indicesMask_);
++    tilingData_.linearIndexTiling.set_coreNum(coreNum_);
++    tilingData_.linearIndexTiling.set_blockLength(blockLength_);
++    tilingData_.linearIndexTiling.set_blockNum(blockNum_);
++    tilingData_.linearIndexTiling.set_blockRemainLength(blockRemainLength_);
++    tilingData_.linearIndexTiling.set_tailBlockNum(tailBlockNum_);
++    tilingData_.linearIndexTiling.set_frontBlockNum(frontBlockNum_);
++    tilingData_.linearIndexTiling.set_frontCoreNum(frontCoreNum_);
++    tilingData_.linearIndexTiling.set_tailCoreNum(tailCoreNum_);
++    tilingData_.linearIndexTiling.set_sortWorkspace(sortWorkspace_);
++    tilingData_.linearIndexTiling.set_isInt64Indices(isInt64Indices_);
++    tilingData_.linearIndexTiling.set_needLargeIndexKernel(needLargeIndexKernel_);
++    tilingData_.viewTiling.set_isViewStride0(isViewStride0_);
++    tilingData_.viewTiling.set_varStride0Elements(varStride0Elements_);
++    tilingData_.viewTiling.set_firstDimStrideRows(firstDimStrideRows_);
++    tilingData_.scatterTiling.set_scatterLength(scatterLength_);
++    tilingData_.scatterTiling.set_tailRow(tailRow_);
++    tilingData_.scatterTiling.set_frontRow(frontRow_);
++    tilingData_.scatterTiling.set_frontNum(frontNum_);
++    tilingData_.scatterTiling.set_tailNum(tailNum_);
++    tilingData_.scatterTiling.set_ubLengthForUpdates(ubLengthForUpdates_);
++    tilingData_.scatterTiling.set_scatterAlignLength(scatterAlignLength_);
++    tilingData_.scatterTiling.set_formDim(formDim_);
++    tilingData_.scatterTiling.set_copyRow(copyRow_);
++    tilingData_.scatterTiling.set_scatterTileNum(scatterTileNum_);
++    tilingData_.scatterTiling.set_scatterTileLength(scatterTileLength_);
++    tilingData_.scatterTiling.set_scatterTileTail(scatterTileTail_);
++    tilingData_.scatterTiling.set_scatterTileAlignLength(scatterTileAlignLength_);
++    tilingData_.hpTiling.set_hpCoreNum(hpCoreNum_);
++    tilingData_.hpTiling.set_hpFrontIndexNum(hpFrontIndexNum_);
++    tilingData_.hpTiling.set_hpTailIndexNum(hpTailIndexNum_);
++    tilingData_.hpTiling.set_hpFrontCoreNum(hpFrontCoreNum_);
++    tilingData_.hpTiling.set_hpTailCoreNum(hpTailCoreNum_);
++    tilingData_.hpTiling.set_hpIndexTileLength(hpIndexTileLength_);
++    tilingData_.hpTiling.set_hpScatterTileLength(hpScatterTileLength_);
++    tilingData_.hpTiling.set_hpScatterTileNum(hpScatterTileNum_);
++    tilingData_.hpTiling.set_hpScatterTileTail(hpScatterTileTail_);
++    tilingData_.hpTiling.set_hpRowBytesAligned(hpRowBytesAligned_);
++    tilingData_.hpTiling.set_hpRowsPerBatch(hpRowsPerBatch_);
++    tilingData_.SaveToBuffer(tilingContext_->GetRawTilingData()->GetData(),
++                             tilingContext_->GetRawTilingData()->GetCapacity());
++    tilingContext_->GetRawTilingData()->SetDataSize(tilingData_.GetDataSize());
++    TilingDataPrint();
++    return ge::GRAPH_SUCCESS;
++}
++
++inline size_t ScatterNdUpdateSkArch22Tiling::CalcWorkSpaceSize(uint64_t indexRow)
++{
++    auto ascendcPlatform = platform_ascendc::PlatformAscendC(tilingContext_->GetPlatformInfo());
++    size_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
++    size_t indexRowAligned = (indexRow + ALIGNED_NUM - 1) & ~(ALIGNED_NUM - 1);
++    sortWorkspace_ = indexRowAligned;
++    size_t totalWorkspace = sysWorkspaceSize;
++    if (isLinearIndex_) {
++        totalWorkspace += sortWorkspace_ * sizeof(int);
++    }
++    if (isSort_) {
++        totalWorkspace += sortWorkspace_ * sizeof(int);
++    }
++    return totalWorkspace;
++}
++
++static ge::graphStatus TilingParseForScatterNdUpdateSkArch22(gert::TilingParseContext* context)
++{
++    auto compileInfo = context->GetCompiledInfo<ScatterNdUpdateSkArch22CompileInfo>();
++    OP_CHECK_NULL_WITH_CONTEXT(context, compileInfo);
++    auto platformInfo = context->GetPlatformInfo();
++    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfo);
++    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
++    compileInfo->vectorCoreNum = ascendcPlatform.GetCoreNumAiv();
++    OP_CHECK_IF((compileInfo->vectorCoreNum <= 0), OP_LOGE(context->GetNodeName(), "Failed to get core num."),
++                return ge::GRAPH_FAILED);
++    uint64_t ubSize = 0;
++    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
++    compileInfo->ubSize = ubSize;
++    OP_CHECK_IF((compileInfo->ubSize <= 0), OP_LOGE(context->GetNodeName(), "Failed to get ub size."),
++                return ge::GRAPH_FAILED);
++    return ge::GRAPH_SUCCESS;
++}
++
++void ScatterNdUpdateSkArch22Tiling::TilingDataPrint() const
++{
++    OP_LOGD(tilingContext_, "coreNum:                   %lu", coreNum_);
++    OP_LOGD(tilingContext_, "ubSize:                    %lu", ubSize_);
++    OP_LOGD(tilingContext_, "tilingKey:                 %lu", tilingKey_);
++    OP_LOGD(tilingContext_, "isInt64Indices:            %d", isInt64Indices_);
++    OP_LOGD(tilingContext_, "needLargeIndexKernel:      %d", needLargeIndexKernel_);
++    OP_LOGD(tilingContext_, "isLinearIndex:             %d", isLinearIndex_);
++    OP_LOGD(tilingContext_, "isSort:                    %d", isSort_);
++
++    OP_LOGD(tilingContext_, "isViewStride0:             %lu", isViewStride0_);
++    OP_LOGD(tilingContext_, "varStride0Elements:        %lu", varStride0Elements_);
++    OP_LOGD(tilingContext_, "firstDimStrideRows:        %lu", firstDimStrideRows_);
++
++    OP_LOGD(tilingContext_, "indexDim:                  %lu", indexDim_);
++    OP_LOGD(tilingContext_, "blockLength:               %lu", blockLength_);
++    OP_LOGD(tilingContext_, "blockNum:                  %lu", blockNum_);
++    OP_LOGD(tilingContext_, "blockRemainLength:         %lu", blockRemainLength_);
++    OP_LOGD(tilingContext_, "frontBlockNum:             %lu", frontBlockNum_);
++    OP_LOGD(tilingContext_, "tailBlockNum:              %lu", tailBlockNum_);
++    OP_LOGD(tilingContext_, "frontCoreNum:              %lu", frontCoreNum_);
++    OP_LOGD(tilingContext_, "tailCoreNum:               %lu", tailCoreNum_);
++    OP_LOGD(tilingContext_, "sortWorkspace:             %lu", sortWorkspace_);
++    for (size_t i = 0; i < indexDim_; i++) {
++        OP_LOGD(tilingContext_, "indicesMask[%zu]:            %lu", i, indicesMask_[i]);
++    }
++
++    OP_LOGD(tilingContext_, "scatterLength:             %lu", scatterLength_);
++    OP_LOGD(tilingContext_, "frontRow:                  %lu", frontRow_);
++    OP_LOGD(tilingContext_, "tailRow:                   %lu", tailRow_);
++    OP_LOGD(tilingContext_, "frontNum:                  %lu", frontNum_);
++    OP_LOGD(tilingContext_, "tailNum:                   %lu", tailNum_);
++    OP_LOGD(tilingContext_, "ubLengthForUpdates:        %lu", ubLengthForUpdates_);
++    OP_LOGD(tilingContext_, "scatterAlignLength:        %lu", scatterAlignLength_);
++    OP_LOGD(tilingContext_, "formDim:                   %lu", formDim_);
++    OP_LOGD(tilingContext_, "copyRow:                   %lu", copyRow_);
++    OP_LOGD(tilingContext_, "scatterTileNum:            %lu", scatterTileNum_);
++    OP_LOGD(tilingContext_, "scatterTileLength:         %lu", scatterTileLength_);
++    OP_LOGD(tilingContext_, "scatterTileTail:           %lu", scatterTileTail_);
++    OP_LOGD(tilingContext_, "scatterTileAlignLength:    %lu", scatterTileAlignLength_);
++
++    OP_LOGD(tilingContext_, "hpCoreNum:                 %lu", hpCoreNum_);
++    OP_LOGD(tilingContext_, "hpFrontIndexNum:           %lu", hpFrontIndexNum_);
++    OP_LOGD(tilingContext_, "hpTailIndexNum:            %lu", hpTailIndexNum_);
++    OP_LOGD(tilingContext_, "hpFrontCoreNum:            %lu", hpFrontCoreNum_);
++    OP_LOGD(tilingContext_, "hpTailCoreNum:             %lu", hpTailCoreNum_);
++    OP_LOGD(tilingContext_, "hpIndexTileLength:         %lu", hpIndexTileLength_);
++    OP_LOGD(tilingContext_, "hpScatterTileLength:       %lu", hpScatterTileLength_);
++    OP_LOGD(tilingContext_, "hpScatterTileNum:          %lu", hpScatterTileNum_);
++    OP_LOGD(tilingContext_, "hpScatterTileTail:         %lu", hpScatterTileTail_);
++    OP_LOGD(tilingContext_, "hpRowBytesAligned:         %lu", hpRowBytesAligned_);
++    OP_LOGD(tilingContext_, "hpRowsPerBatch:            %lu", hpRowsPerBatch_);
++}
++
++namespace {
++struct ScatterInitInfo {
++    uint64_t totalLength;
++    uint64_t indexRow;
++    uint64_t indexDim;
++    uint64_t isInt64Indices;
++    uint64_t scatterLength;
++};
++} // namespace
++
++static ScatterInitInfo ParseScatterShapes(const gert::TilingContext* ctx, uint64_t scatterLengthInit)
++{
++    ScatterInitInfo info{};
++    info.scatterLength = scatterLengthInit;
++    // torch_npu 环境下 originShape 为 1-D storageDims，必须读 GetStorageShape()（aclnn 已 SetStorageShape 修正）
++    auto varRefShape = ctx->GetInputShape(0)->GetStorageShape();
++    auto indicesShape = ctx->GetInputShape(1)->GetStorageShape();
++    uint64_t varDimNum = varRefShape.GetDimNum();
++    info.indexDim = indicesShape.GetDim(indicesShape.GetDimNum() - 1);
++    auto indicesDtype = ctx->GetInputDesc(1)->GetDataType();
++    info.isInt64Indices = (indicesDtype == ge::DT_INT64);
++    info.totalLength = 1;
++    for (uint64_t i = 0; i < info.indexDim; ++i) {
++        info.totalLength *= varRefShape.GetDim(i);
++    }
++    if (varDimNum > info.indexDim) {
++        for (uint64_t i = info.indexDim; i < varDimNum; i++) {
++            info.scatterLength *= varRefShape.GetDim(i);
++        }
++    }
++    info.indexRow = 1;
++    for (uint64_t i = 0; i < indicesShape.GetDimNum() - 1; i++) {
++        info.indexRow *= indicesShape.GetDim(i);
++    }
++    return info;
++}
++
++ge::graphStatus ScatterNdUpdateSkArch22Tiling::Init()
++{
++    auto info = ParseScatterShapes(tilingContext_, scatterLength_);
++    indexDim_ = info.indexDim;
++    isInt64Indices_ = info.isInt64Indices;
++    scatterLength_ = info.scatterLength;
++    if (isInt64Indices_) {
++        needLargeIndexKernel_ = !IsLinearIndex(info.totalLength);
++    }
++    if (needLargeIndexKernel_) {
++        isSort_ = false;
++        isLinearIndex_ = false;
++    } else {
++        isSort_ = IsSort(info.totalLength);
++        isLinearIndex_ = IsLinearIndex(info.totalLength);
++    }
++    auto compileInfo = tilingContext_->GetCompileInfo<ScatterNdUpdateSkArch22CompileInfo>();
++    OP_CHECK_NULL_WITH_CONTEXT(tilingContext_, compileInfo);
++    // Use all available vector cores for full-core scheduling.
++    coreNum_ = static_cast<uint64_t>(compileInfo->vectorCoreNum);
++    ubSize_ = compileInfo->ubSize;
++    GetDtypeSize();
++    SetTilingKeyMode();
++    tilingContext_->SetScheduleMode(1);
++    Tiling4LinearIndex(info.indexRow, indexDim_);
++    Tiling4Scatter(info.totalLength);
++    Tiling4Hp(info.indexRow);
++    if (HandleViewStride() != ge::GRAPH_SUCCESS) {
++        return ge::GRAPH_FAILED;
++    }
++    size_t* currentWorkSpace = tilingContext_->GetWorkspaceSizes(1);
++    currentWorkSpace[0] = CalcWorkSpaceSize(info.indexRow);
++    return ge::GRAPH_SUCCESS;
++}
++
++// tiling dispatch entry
++static ge::graphStatus ScatterNdUpdateSkArch22TilingFunc(gert::TilingContext* context)
++{
++    ScatterNdUpdateSkArch22Tiling tilingOp(context);
++    if (tilingOp.Init() != ge::GRAPH_SUCCESS) {
++        OP_LOGE(context->GetNodeName(), "Tiling init fail");
++        return ge::GRAPH_FAILED;
++    }
++    return tilingOp.SetKernelTiling();
++}
++
++IMPL_OP_OPTILING(ScatterNdUpdateSk)
++    .Tiling(ScatterNdUpdateSkArch22TilingFunc)
++    .TilingParse<ScatterNdUpdateSkArch22CompileInfo>(TilingParseForScatterNdUpdateSkArch22);
++
++} // namespace optiling
+diff --git a/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_tiling.h b/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_tiling.h
+new file mode 100644
+index 00000000..585d5772
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_host/scatter_nd_update_sk_tiling.h
+@@ -0,0 +1,180 @@
++/**
++ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file scatter_nd_update_tiling.h
++ * \brief scatter_nd_update arch22 tiling data definition
++ */
++
++#ifndef SCATTER_ND_UPDATE_SK_ARCH22_TILING_H
++#define SCATTER_ND_UPDATE_SK_ARCH22_TILING_H
++
++#include "register/tilingdata_base.h"
++#include "tiling/tiling_api.h"
++
++constexpr uint64_t MAX_DIM_NUM = 8;
++
++namespace optiling {
++
++BEGIN_TILING_DATA_DEF(ScatterNdUpdateSkScatterTiling)
++TILING_DATA_FIELD_DEF(uint64_t, scatterLength)
++TILING_DATA_FIELD_DEF(uint64_t, tailRow)
++TILING_DATA_FIELD_DEF(uint64_t, frontRow)
++TILING_DATA_FIELD_DEF(uint64_t, frontNum)
++TILING_DATA_FIELD_DEF(uint64_t, tailNum)
++TILING_DATA_FIELD_DEF(uint64_t, ubLengthForUpdates)
++TILING_DATA_FIELD_DEF(uint64_t, scatterAlignLength)
++TILING_DATA_FIELD_DEF(uint64_t, formDim)
++TILING_DATA_FIELD_DEF(uint64_t, copyRow)
++TILING_DATA_FIELD_DEF(uint64_t, scatterTileNum)
++TILING_DATA_FIELD_DEF(uint64_t, scatterTileLength)
++TILING_DATA_FIELD_DEF(uint64_t, scatterTileTail)
++TILING_DATA_FIELD_DEF(uint64_t, scatterTileAlignLength)
++END_TILING_DATA_DEF
++
++REGISTER_TILING_DATA_CLASS(ScatterNdUpdateSkScatterTilingOp, ScatterNdUpdateSkScatterTiling)
++
++BEGIN_TILING_DATA_DEF(ScatterNdUpdateSkLinearIndexTiling)
++TILING_DATA_FIELD_DEF(uint64_t, coreNum)
++TILING_DATA_FIELD_DEF(uint64_t, ubSize)
++TILING_DATA_FIELD_DEF(uint64_t, indexDim)
++TILING_DATA_FIELD_DEF(uint64_t, blockLength)
++TILING_DATA_FIELD_DEF(uint64_t, blockNum)
++TILING_DATA_FIELD_DEF(uint64_t, blockRemainLength)
++TILING_DATA_FIELD_DEF(uint64_t, tailBlockNum)
++TILING_DATA_FIELD_DEF(uint64_t, frontBlockNum)
++TILING_DATA_FIELD_DEF(uint64_t, frontCoreNum)
++TILING_DATA_FIELD_DEF(uint64_t, tailCoreNum)
++TILING_DATA_FIELD_DEF(uint64_t, sortWorkspace)
++TILING_DATA_FIELD_DEF_ARR(uint64_t, MAX_DIM_NUM, indicesMask)
++TILING_DATA_FIELD_DEF(uint64_t, isInt64Indices)
++TILING_DATA_FIELD_DEF(uint64_t, needLargeIndexKernel)
++END_TILING_DATA_DEF
++
++REGISTER_TILING_DATA_CLASS(ScatterNdUpdateSkLinearIndexTilingOp, ScatterNdUpdateSkLinearIndexTiling)
++
++BEGIN_TILING_DATA_DEF(ScatterNdUpdateSkViewTiling)
++TILING_DATA_FIELD_DEF(uint64_t, isViewStride0)
++TILING_DATA_FIELD_DEF(uint64_t, varStride0Elements)
++TILING_DATA_FIELD_DEF(uint64_t, firstDimStrideRows)
++END_TILING_DATA_DEF
++
++REGISTER_TILING_DATA_CLASS(ScatterNdUpdateSkViewTilingOp, ScatterNdUpdateSkViewTiling)
++
++BEGIN_TILING_DATA_DEF(ScatterNdUpdateSkHpTiling)
++TILING_DATA_FIELD_DEF(uint64_t, hpCoreNum)
++TILING_DATA_FIELD_DEF(uint64_t, hpFrontIndexNum)
++TILING_DATA_FIELD_DEF(uint64_t, hpTailIndexNum)
++TILING_DATA_FIELD_DEF(uint64_t, hpFrontCoreNum)
++TILING_DATA_FIELD_DEF(uint64_t, hpTailCoreNum)
++TILING_DATA_FIELD_DEF(uint64_t, hpIndexTileLength)
++TILING_DATA_FIELD_DEF(uint64_t, hpScatterTileLength)
++TILING_DATA_FIELD_DEF(uint64_t, hpScatterTileNum)
++TILING_DATA_FIELD_DEF(uint64_t, hpScatterTileTail)
++TILING_DATA_FIELD_DEF(uint64_t, hpRowBytesAligned)
++TILING_DATA_FIELD_DEF(uint64_t, hpRowsPerBatch)
++END_TILING_DATA_DEF
++
++REGISTER_TILING_DATA_CLASS(ScatterNdUpdateSkHpTilingOp, ScatterNdUpdateSkHpTiling)
++
++BEGIN_TILING_DATA_DEF(ScatterNdUpdateSkArch22TilingData)
++TILING_DATA_FIELD_DEF_STRUCT(ScatterNdUpdateSkScatterTiling, scatterTiling)
++TILING_DATA_FIELD_DEF_STRUCT(ScatterNdUpdateSkLinearIndexTiling, linearIndexTiling)
++TILING_DATA_FIELD_DEF_STRUCT(ScatterNdUpdateSkHpTiling, hpTiling)
++TILING_DATA_FIELD_DEF_STRUCT(ScatterNdUpdateSkViewTiling, viewTiling)
++END_TILING_DATA_DEF
++
++REGISTER_TILING_DATA_CLASS(ScatterNdUpdateSk, ScatterNdUpdateSkArch22TilingData)
++REGISTER_TILING_DATA_CLASS(ScatterNdUpdateSkTilingDataOp, ScatterNdUpdateSkArch22TilingData)
++
++struct ScatterNdUpdateSkArch22CompileInfo {
++    uint32_t vectorCoreNum = 0;
++    uint64_t ubSize = 0;
++};
++
++class ScatterNdUpdateSkArch22Tiling {
++public:
++    explicit ScatterNdUpdateSkArch22Tiling(gert::TilingContext* context) : tilingContext_(context) {}
++    ge::graphStatus Init();
++    ge::graphStatus SetKernelTiling();
++    void TilingDataPrint() const;
++
++private:
++    inline bool IsSort(uint64_t totalLength) const;
++    inline bool IsLinearIndex(uint64_t totalLength) const;
++    inline size_t CalcWorkSpaceSize(uint64_t indexRow);
++    inline void SetTilingKeyMode();
++    inline void GetDtypeSize();
++    inline void Tiling4Scatter(uint64_t totalLength);
++    inline void Tiling4LinearIndex(uint64_t indexRow, uint64_t indexDim);
++    inline void Tiling4Hp(uint64_t indexRow);
++    inline uint64_t Tiling4HpScatterShape();
++    inline void Tiling4HpIndexTile(uint64_t updateUbBytes);
++    inline void Tiling4HpCorePartition(uint64_t indexRow);
++    inline ge::graphStatus HandleViewStride();
++
++    ScatterNdUpdateSkArch22TilingData tilingData_;
++    gert::TilingContext* tilingContext_ = nullptr;
++
++    uint64_t coreNum_ = 0;
++    uint64_t tilingKey_ = 0;
++    uint64_t ubSize_ = 0;
++    bool isLinearIndex_ = false;
++    bool isSort_ = false;
++    uint64_t sortWorkspace_ = 0;
++    uint64_t dataTypeSize_ = 0;
++    bool isInt64Indices_ = false;
++    bool needLargeIndexKernel_ = false;
++    uint64_t isViewStride0_ = 0;
++    uint64_t varStride0Elements_ = 0;
++    uint64_t firstDimStrideRows_ = 1;
++
++private:
++    // LinearIndex
++    uint64_t indexDim_ = 0;
++    uint64_t blockLength_ = 0;
++    uint64_t blockNum_ = 0;
++    uint64_t blockRemainLength_ = 0;
++    uint64_t tailBlockNum_ = 0;
++    uint64_t frontBlockNum_ = 0;
++    uint64_t frontCoreNum_ = 0;
++    uint64_t tailCoreNum_ = 0;
++    uint64_t indicesMask_[MAX_DIM_NUM] = {0};
++
++    // Scatter
++    uint64_t scatterLength_ = 1;
++    uint64_t tailRow_ = 0;
++    uint64_t frontRow_ = 0;
++    uint64_t frontNum_ = 0;
++    uint64_t tailNum_ = 0;
++    uint64_t ubLengthForUpdates_ = 0;
++    uint64_t scatterAlignLength_ = 0;
++    uint64_t formDim_ = 0;
++    uint64_t copyRow_ = 0;
++    uint64_t scatterTileNum_ = 1;
++    uint64_t scatterTileLength_ = 0;
++    uint64_t scatterTileTail_ = 0;
++    uint64_t scatterTileAlignLength_ = 0;
++
++    // HighPerformance
++    uint64_t hpCoreNum_ = 0;
++    uint64_t hpFrontIndexNum_ = 0;
++    uint64_t hpTailIndexNum_ = 0;
++    uint64_t hpFrontCoreNum_ = 0;
++    uint64_t hpTailCoreNum_ = 0;
++    uint64_t hpIndexTileLength_ = 0;
++    uint64_t hpScatterTileLength_ = 0;
++    uint64_t hpScatterTileNum_ = 1;
++    uint64_t hpScatterTileTail_ = 0;
++    uint64_t hpRowBytesAligned_ = 0;
++    uint64_t hpRowsPerBatch_ = 1;
++};
++} // namespace optiling
++#endif // SCATTER_ND_UPDATE_ARCH22_TILING_H
+diff --git a/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update.h b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update.h
+new file mode 100644
+index 00000000..cd2da3d1
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update.h
+@@ -0,0 +1,257 @@
++/**
++ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file scatter_nd_update.h
++ * \brief Scatter Kernel (Sort)
++ */
++
++#include "kernel_operator.h"
++#include "kernel_tiling/kernel_tiling.h"
++#include "scatter_nd_update_common.h"
++
++namespace ScatterNdUpdate {
++template <typename T, bool isViewStride0 = false>
++class ScatterNdUpdateKernel {
++public:
++    __aicore__ inline ScatterNdUpdateKernel() = delete;
++    __aicore__ inline ScatterNdUpdateKernel(GM_ADDR updates, GM_ADDR output, GM_ADDR workSpace,
++                                            const ScatterNdUpdateSkArch22TilingData& tiling, TPipe& pipe)
++    {
++        InitParams(tiling);
++        InitBuffers(pipe);
++        SetGmAddr(updates, output, workSpace, tiling);
++    }
++
++    __aicore__ inline void InitParams(const ScatterNdUpdateSkArch22TilingData& tiling)
++    {
++        blockIdx_ = GetBlockIdx();
++        CalcBlockDistribution(blockIdx_, tiling.scatterTiling.frontNum, tiling.scatterTiling.frontRow,
++                              tiling.scatterTiling.tailRow, computeRow_, start_);
++        end_ = start_ + computeRow_;
++        blockNum_ = tiling.linearIndexTiling.blockNum;
++        blockLength_ = tiling.linearIndexTiling.blockLength;
++        blockRemainLength_ = tiling.linearIndexTiling.blockRemainLength;
++        coreNum_ = tiling.linearIndexTiling.coreNum;
++
++        scatterLength_ = tiling.scatterTiling.scatterLength;
++        scatterAlignLength_ = tiling.scatterTiling.scatterAlignLength;
++        ubLengthForUpdates_ = tiling.scatterTiling.ubLengthForUpdates;
++        formDim_ = tiling.scatterTiling.formDim;
++        copyRow_ = tiling.scatterTiling.copyRow;
++        scatterTileNum_ = tiling.scatterTiling.scatterTileNum;
++        scatterTileLength_ = tiling.scatterTiling.scatterTileLength;
++        scatterTileTail_ = tiling.scatterTiling.scatterTileTail;
++        scatterTileAlignLength_ = tiling.scatterTiling.scatterTileAlignLength;
++
++        varStride0Elements_ = tiling.viewTiling.varStride0Elements;
++        firstDimStrideRows_ = tiling.viewTiling.firstDimStrideRows;
++    }
++
++    __aicore__ inline void InitBuffers(TPipe& pipe)
++    {
++        pipe.InitBuffer(indiceQue_, DOUBLE_BUFFER, blockLength_ * sizeof(int));
++        pipe.InitBuffer(posIdxQue_, DOUBLE_BUFFER, blockLength_ * sizeof(int));
++        pipe.InitBuffer(updateQue_, DOUBLE_BUFFER, ubLengthForUpdates_ * sizeof(T));
++    }
++
++    __aicore__ inline void SetGmAddr(GM_ADDR updates, GM_ADDR output, GM_ADDR workSpace,
++                                     const ScatterNdUpdateSkArch22TilingData& tiling)
++    {
++        sortedIndicesGm_.SetGlobalBuffer((__gm__ int*)workSpace);
++        posIndicesGm_.SetGlobalBuffer((__gm__ int*)workSpace + tiling.linearIndexTiling.sortWorkspace);
++        updatesGm_.SetGlobalBuffer((__gm__ T*)updates);
++        outputGm_.SetGlobalBuffer((__gm__ T*)output);
++    }
++
++    __aicore__ inline void Process()
++    {
++        for (uint64_t i = 0; i < blockNum_; ++i) {
++            CopyIndicesIn(i, false);
++            Compute(i, false);
++            PipeMte3ToS();
++        }
++        if (blockRemainLength_ != 0) {
++            CopyIndicesIn(blockNum_, true);
++            Compute(blockNum_, true);
++            PipeMte3ToS();
++        }
++    }
++
++    __aicore__ inline void CopyIndicesIn(uint64_t process, bool isTail)
++    {
++        uint64_t copyNum = isTail ? blockRemainLength_ : blockLength_;
++        LocalTensor<int> indiceLocal = indiceQue_.AllocTensor<int>();
++        LocalTensor<int> posIdxLocal = posIdxQue_.AllocTensor<int>();
++        uint64_t indicesOffset = isTail ? (blockNum_ * blockLength_) : (process * blockLength_);
++        DataCopyParams indiceCopyParams{1, static_cast<uint16_t>(copyNum * sizeof(int)), 0, 0};
++        DataCopyPadParams padParams{true, 0, 0, 0};
++        DataCopyPad(indiceLocal, sortedIndicesGm_[indicesOffset], indiceCopyParams, padParams);
++        DataCopyPad(posIdxLocal, posIndicesGm_[indicesOffset], indiceCopyParams, padParams);
++        PipeMte2ToS();
++        PipeBarrier<PIPE_V>();
++        UpdateSearchParam(indiceLocal, isTail);
++        indiceQue_.EnQue<int>(indiceLocal);
++        posIdxQue_.EnQue<int>(posIdxLocal);
++    }
++
++    __aicore__ inline void CopyUpdateIn(LocalTensor<T>& updateLocal, uint64_t gmIdx, uint64_t ubIdx, uint64_t tileIdx,
++                                        uint64_t tileLength)
++    {
++        uint64_t gmOffset = gmIdx * scatterLength_ + tileIdx * scatterTileLength_;
++        uint64_t ubOffset = ubIdx * scatterTileAlignLength_;
++        DataCopyExtParams updateCopyParams{1, static_cast<uint32_t>(tileLength * sizeof(T)), 0, 0, 0};
++        DataCopyPadExtParams<T> padParams{true, 0, 0, 0};
++        DataCopyPad(updateLocal[ubOffset], updatesGm_[gmOffset], updateCopyParams, padParams);
++        PipeMte2ToS();
++    }
++
++    // 降序数组：二分查找边界
++    __aicore__ inline int64_t findFirstLt(LocalTensor<int>& indiceLocal, int64_t target, bool isTail)
++    {
++        int64_t left = 0;
++        int64_t right = (isTail ? blockRemainLength_ : blockLength_) - 1;
++        int64_t res = isTail ? blockRemainLength_ : blockLength_;
++        while (left <= right) {
++            int64_t mid = left + (right - left) / 2;
++            int64_t value = indiceLocal.GetValue(mid);
++            if (value < target) {
++                res = mid;
++                right = mid - 1;
++            } else {
++                left = mid + 1;
++            }
++        }
++        return res;
++    }
++
++    __aicore__ inline int64_t findLastGe(LocalTensor<int>& indiceLocal, int64_t target, bool isTail)
++    {
++        int64_t left = 0;
++        int64_t right = (isTail ? blockRemainLength_ : blockLength_) - 1;
++        int64_t res = -1;
++        while (left <= right) {
++            int64_t mid = left + (right - left) / 2;
++            int64_t value = indiceLocal.GetValue(mid);
++            if (value >= target) {
++                res = mid;
++                left = mid + 1;
++            } else {
++                right = mid - 1;
++            }
++        }
++        return res;
++    }
++
++    __aicore__ inline void UpdateSearchParam(LocalTensor<int>& indiceLocal, bool isTail)
++    {
++        int64_t searchNum = isTail ? blockRemainLength_ : blockLength_;
++        leftBound_ = findFirstLt(indiceLocal, end_, isTail);
++        rightBound_ = findLastGe(indiceLocal, start_, isTail);
++        isValidBound_ = (leftBound_ < searchNum && rightBound_ != -1 && leftBound_ <= rightBound_);
++    }
++
++    __aicore__ inline void Compute(uint64_t process, bool isTail)
++    {
++        LocalTensor<int> indiceLocal = indiceQue_.DeQue<int>();
++        LocalTensor<int> posIdxLocal = posIdxQue_.DeQue<int>();
++
++        if (!isValidBound_) {
++            indiceQue_.FreeTensor<int>(indiceLocal);
++            posIdxQue_.FreeTensor<int>(posIdxLocal);
++            return;
++        }
++
++        for (uint64_t tileIdx = 0; tileIdx < scatterTileNum_; ++tileIdx) {
++            uint64_t tileLength = (tileIdx == scatterTileNum_ - 1) ? scatterTileTail_ : scatterTileLength_;
++
++            uint64_t inUbNum = 0;
++            LocalTensor<T> updateLocal;
++
++            lastProcessedIdx_ = -1;
++
++            for (int64_t i = rightBound_; i >= leftBound_; --i) {
++                if (inUbNum == 0) {
++                    updateLocal = updateQue_.AllocTensor<T>();
++                }
++                int64_t posIdx = posIdxLocal.GetValue(i);
++                CopyUpdateIn(updateLocal, posIdx, inUbNum, tileIdx, tileLength);
++                inUbNum++;
++
++                if (inUbNum == copyRow_) {
++                    updateQue_.EnQue<T>(updateLocal);
++                    CopyOut(inUbNum, i, indiceLocal, posIdxLocal, tileIdx, tileLength);
++                    inUbNum = 0;
++                }
++                if (i == leftBound_ && inUbNum != 0) {
++                    updateQue_.EnQue<T>(updateLocal);
++                    CopyOut(inUbNum, i, indiceLocal, posIdxLocal, tileIdx, tileLength);
++                }
++            }
++        }
++
++        indiceQue_.FreeTensor<int>(indiceLocal);
++        posIdxQue_.FreeTensor<int>(posIdxLocal);
++    }
++
++    __aicore__ inline void CopyOut(uint64_t inUbNum, int64_t curIdx, LocalTensor<int>& indiceLocal,
++                                   LocalTensor<int>& posIdxLocal, uint64_t tileIdx, uint64_t tileLength)
++    {
++        LocalTensor<T> updateLocal = updateQue_.DeQue<T>();
++        DataCopyExtParams outParams{1, static_cast<uint32_t>(tileLength * sizeof(T)), 0, 0, 0};
++        for (int64_t i = curIdx + inUbNum - 1; i >= curIdx; --i) {
++            int64_t curIdxValue = indiceLocal.GetValue(i);
++            if (curIdxValue == lastProcessedIdx_)
++                continue;
++            lastProcessedIdx_ = curIdxValue;
++            uint64_t outOffset = ResolveOutOffset<isViewStride0>(static_cast<uint64_t>(curIdxValue), scatterLength_,
++                                                                 firstDimStrideRows_, varStride0Elements_,
++                                                                 tileIdx * scatterTileLength_);
++            uint64_t updateOffset = (curIdx + inUbNum - 1 - i) * scatterTileAlignLength_;
++            DataCopyPad(outputGm_[outOffset], updateLocal[updateOffset], outParams);
++        }
++        PipeMte3ToS();
++        updateQue_.FreeTensor<T>(updateLocal);
++    }
++
++private:
++    GlobalTensor<int> sortedIndicesGm_;
++    GlobalTensor<int> posIndicesGm_;
++    GlobalTensor<T> updatesGm_;
++    GlobalTensor<T> outputGm_;
++    TQue<TPosition::VECIN, DOUBLE_BUFFER> indiceQue_;
++    TQue<TPosition::VECIN, DOUBLE_BUFFER> posIdxQue_;
++    TQue<TPosition::VECOUT, DOUBLE_BUFFER> updateQue_;
++
++    uint64_t blockIdx_;
++    uint64_t computeRow_;
++    uint64_t start_;
++    uint64_t end_;
++    uint64_t blockNum_;
++    uint64_t blockLength_;
++    uint64_t blockRemainLength_;
++    uint64_t scatterLength_;
++    uint64_t scatterAlignLength_;
++    uint64_t ubLengthForUpdates_;
++    uint64_t formDim_;
++    uint64_t copyRow_;
++    uint64_t coreNum_;
++    uint64_t scatterTileNum_;
++    uint64_t scatterTileLength_;
++    uint64_t scatterTileTail_;
++    uint64_t scatterTileAlignLength_;
++    int64_t leftBound_;
++    int64_t rightBound_;
++    bool isValidBound_;
++    int64_t lastProcessedIdx_;
++    uint64_t varStride0Elements_;
++    uint64_t firstDimStrideRows_;
++};
++} // namespace ScatterNdUpdate
+diff --git a/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_common.h b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_common.h
+new file mode 100644
+index 00000000..4ebb1f17
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_common.h
+@@ -0,0 +1,145 @@
++/**
++ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file scatter_nd_update_common.h
++ * \brief ScatterNdUpdate 公共定义和工具函数
++ */
++
++#ifndef SCATTER_ND_UPDATE_COMMON_H
++#define SCATTER_ND_UPDATE_COMMON_H
++
++#include "kernel_operator.h"
++
++namespace ScatterNdUpdate {
++using namespace AscendC;
++
++// 公共常量定义
++constexpr uint64_t DOUBLE_BUFFER = 1;
++constexpr uint64_t SORT_RES_NUM = 2;
++constexpr uint64_t SORT_TMP_NUM = 3;
++constexpr uint64_t ALIGNED_BLOCK_NUM = 32;
++constexpr uint64_t ALIGN_NUM = 8; // 32 字节对齐 = 8 个 int32
++constexpr uint64_t ALIGNED_SIZE = 512;
++
++// 公共同步函数
++__aicore__ inline void PipeMte2ToS()
++{
++    event_t eventID = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_S));
++    SetFlag<HardEvent::MTE2_S>(eventID);
++    WaitFlag<HardEvent::MTE2_S>(eventID);
++}
++
++__aicore__ inline void PipeMte3ToS()
++{
++    event_t eventID = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_S));
++    SetFlag<HardEvent::MTE3_S>(eventID);
++    WaitFlag<HardEvent::MTE3_S>(eventID);
++}
++
++__aicore__ inline void PipeVToMte3()
++{
++    event_t eventID = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
++    SetFlag<HardEvent::V_MTE3>(eventID);
++    WaitFlag<HardEvent::V_MTE3>(eventID);
++}
++
++__aicore__ inline void PipeVToS()
++{
++    event_t eventID = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));
++    SetFlag<HardEvent::V_S>(eventID);
++    WaitFlag<HardEvent::V_S>(eventID);
++}
++
++__aicore__ inline uint64_t ComputeViewedRowOffset(uint64_t linearIndex, uint64_t firstDimStrideRows,
++                                                  uint64_t varStride0Elements, uint64_t scatterLength)
++{
++    if (firstDimStrideRows == 0) {
++        return linearIndex * scatterLength;
++    }
++    uint64_t i0 = linearIndex / firstDimStrideRows;
++    uint64_t rest = linearIndex - i0 * firstDimStrideRows;
++    return i0 * varStride0Elements + rest * scatterLength;
++}
++
++// 统一处理 view-stride0 与连续两条路径的输出偏移计算。
++template <bool isViewStride0>
++__aicore__ inline uint64_t ResolveOutOffset(uint64_t linearIndex, uint64_t scatterLength, uint64_t firstDimStrideRows,
++                                            uint64_t varStride0Elements, uint64_t tileOffsetElements)
++{
++    if constexpr (isViewStride0) {
++        return ComputeViewedRowOffset(linearIndex, firstDimStrideRows, varStride0Elements, scatterLength) +
++               tileOffsetElements;
++    } else {
++        return linearIndex * scatterLength + tileOffsetElements;
++    }
++}
++
++// 计算 block 分布参数
++__aicore__ inline void CalcBlockDistribution(uint64_t blockIdx, uint64_t frontNum, uint64_t frontRow, uint64_t tailRow,
++                                             uint64_t& computeRow, uint64_t& start)
++{
++    if (blockIdx >= frontNum) {
++        computeRow = tailRow;
++        start = frontNum * frontRow + (blockIdx - frontNum) * computeRow;
++    } else {
++        computeRow = frontRow;
++        start = blockIdx * computeRow;
++    }
++}
++
++__aicore__ inline void ComputeLinearIndexFromIndices(LocalTensor<int>& indicesLocal,
++                                                     LocalTensor<int>& indicesOriginLocal,
++                                                     LocalTensor<int>& addTmpLocal, LocalTensor<int>& rangeLocal,
++                                                     const uint64_t* indicesMask, uint64_t indexDim, uint64_t rows)
++{
++    int32_t mulValue = static_cast<int32_t>(indexDim * sizeof(int));
++    Duplicate<int>(indicesLocal, 0, rows);
++    CreateVecIndex(rangeLocal, (int)0, rows);
++    PipeBarrier<PIPE_V>();
++    Muls(rangeLocal, rangeLocal, mulValue, rows);
++    PipeBarrier<PIPE_V>();
++    for (uint64_t i = 0; i < indexDim; ++i) {
++        if (i != 0) {
++            Adds(rangeLocal, rangeLocal, (int)(sizeof(int)), rows);
++            PipeBarrier<PIPE_V>();
++        }
++        LocalTensor<uint32_t> rangeCasted = rangeLocal.ReinterpretCast<uint32_t>();
++        Gather(addTmpLocal, indicesOriginLocal, rangeCasted, (uint32_t)0, (uint32_t)rows);
++        PipeBarrier<PIPE_V>();
++        Muls(addTmpLocal, addTmpLocal, (int)indicesMask[i], rows);
++        PipeBarrier<PIPE_V>();
++        Add(indicesLocal, indicesLocal, addTmpLocal, rows);
++        PipeBarrier<PIPE_V>();
++    }
++}
++
++template <typename T, bool isViewStride0>
++__aicore__ inline void DoScatterCopy(LocalTensor<T>& updateLocal, GlobalTensor<T>& updatesGm, GlobalTensor<T>& outputGm,
++                                     uint64_t gmOffset, uint64_t tileLength, int64_t linearIndex, uint64_t tileIdx,
++                                     uint64_t scatterTileLength, uint64_t firstDimStrideRows,
++                                     uint64_t varStride0Elements, uint64_t scatterLength)
++{
++    DataCopyExtParams updateCopyParams{1, static_cast<uint32_t>(tileLength * sizeof(T)), 0, 0, 0};
++    DataCopyPadExtParams<T> padParams{true, 0, 0, 0};
++    DataCopyPad(updateLocal, updatesGm[gmOffset], updateCopyParams, padParams);
++    PipeMte2ToS();
++
++    uint64_t outOffset = ResolveOutOffset<isViewStride0>(static_cast<uint64_t>(linearIndex), scatterLength,
++                                                         firstDimStrideRows, varStride0Elements,
++                                                         tileIdx * scatterTileLength);
++    DataCopyExtParams outParams{1, static_cast<uint32_t>(tileLength * sizeof(T)), 0, 0, 0};
++    DataCopyPad(outputGm[outOffset], updateLocal, outParams);
++    PipeMte3ToS();
++}
++
++} // namespace ScatterNdUpdate
++
++#endif // SCATTER_ND_UPDATE_COMMON_H
+diff --git a/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_large_index.h b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_large_index.h
+new file mode 100644
+index 00000000..8b04713c
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_large_index.h
+@@ -0,0 +1,181 @@
++/**
++ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file scatter_nd_update_large_index.h
++ * \brief LargeIndex Kernel (index > 2^31-1)
++ */
++
++#include "kernel_operator.h"
++#include "kernel_tiling/kernel_tiling.h"
++#include "scatter_nd_update_common.h"
++
++namespace ScatterNdUpdate {
++
++template <typename T, bool isViewStride0 = false>
++class LargeIndexKernel {
++public:
++    __aicore__ inline LargeIndexKernel() = delete;
++    __aicore__ inline LargeIndexKernel(GM_ADDR indices, GM_ADDR updates, GM_ADDR output,
++                                       const ScatterNdUpdateSkArch22TilingData& tiling, TPipe& pipe)
++    {
++        InitParams(tiling);
++        InitBuffers(pipe);
++        SetGmAddr(indices, updates, output, tiling);
++    }
++
++    __aicore__ inline void InitParams(const ScatterNdUpdateSkArch22TilingData& tiling)
++    {
++        blockIdx_ = GetBlockIdx();
++
++        CalcBlockDistribution(blockIdx_, tiling.scatterTiling.frontNum, tiling.scatterTiling.frontRow,
++                              tiling.scatterTiling.tailRow, computeRow_, start_);
++        end_ = start_ + computeRow_;
++
++        startInt64_ = static_cast<int64_t>(start_);
++        endInt64_ = static_cast<int64_t>(end_);
++
++        indexDim_ = tiling.linearIndexTiling.indexDim;
++        blockLength_ = tiling.linearIndexTiling.blockLength;
++        blockNum_ = tiling.linearIndexTiling.blockNum;
++        blockRemainLength_ = tiling.linearIndexTiling.blockRemainLength;
++
++        scatterLength_ = tiling.scatterTiling.scatterLength;
++        ubLengthForUpdates_ = tiling.scatterTiling.ubLengthForUpdates;
++        scatterTileNum_ = tiling.scatterTiling.scatterTileNum;
++        scatterTileLength_ = tiling.scatterTiling.scatterTileLength;
++        scatterTileTail_ = tiling.scatterTiling.scatterTileTail;
++
++        for (uint64_t i = 0; i < indexDim_; ++i) {
++            indicesMask_[i] = tiling.linearIndexTiling.indicesMask[i];
++        }
++
++        varStride0Elements_ = tiling.viewTiling.varStride0Elements;
++        firstDimStrideRows_ = tiling.viewTiling.firstDimStrideRows;
++    }
++
++    __aicore__ inline void InitBuffers(TPipe& pipe)
++    {
++        uint64_t indicesInt64Size = ((blockLength_ * indexDim_ * 2) + ALIGN_NUM - 1) & ~(ALIGN_NUM - 1);
++        uint64_t updateBufBytes = (ubLengthForUpdates_ * sizeof(T) + 31) & ~31ULL;
++
++        pipe.InitBuffer(indicesBuf, indicesInt64Size * sizeof(int));
++        pipe.InitBuffer(updateBuf, updateBufBytes);
++
++        indicesInt64Local = indicesBuf.Get<int>().ReinterpretCast<int64_t>();
++        updateLocal = updateBuf.Get<T>();
++    }
++
++    __aicore__ inline void SetGmAddr(GM_ADDR indices, GM_ADDR updates, GM_ADDR output,
++                                     const ScatterNdUpdateSkArch22TilingData& tiling)
++    {
++        indicesGmInt64_.SetGlobalBuffer((__gm__ int64_t*)indices);
++        updatesGm_.SetGlobalBuffer((__gm__ T*)updates);
++        outputGm_.SetGlobalBuffer((__gm__ T*)output);
++    }
++
++    __aicore__ inline void Process()
++    {
++        for (uint64_t blockIdx = 0; blockIdx < blockNum_; ++blockIdx) {
++            ProcessOneBlock(blockIdx, false);
++        }
++        if (blockRemainLength_ != 0) {
++            ProcessOneBlock(blockNum_, true);
++        }
++    }
++
++    __aicore__ inline void ProcessOneBlock(uint64_t blockIdx, bool isTail)
++    {
++        uint64_t copyRow = isTail ? blockRemainLength_ : blockLength_;
++        CopyInInt64(blockIdx, isTail);
++
++        for (uint64_t i = 0; i < copyRow; ++i) {
++            int64_t linearIndex = ComputeLinearIndex(i);
++            if (linearIndex >= startInt64_ && linearIndex < endInt64_) {
++                ScatterUpdate(i, linearIndex);
++            }
++        }
++    }
++
++    __aicore__ inline void CopyInInt64(uint64_t blockIdx, bool isTail)
++    {
++        uint64_t indicesOffset = blockIdx * blockLength_ * indexDim_;
++        uint64_t copyRow = isTail ? blockRemainLength_ : blockLength_;
++
++        DataCopyExtParams copyParams{1, static_cast<uint32_t>(copyRow * indexDim_ * sizeof(int64_t)), 0, 0, 0};
++        DataCopyPadExtParams<int64_t> padParams{true, 0, 0, 0};
++        DataCopyPad(indicesInt64Local, indicesGmInt64_[indicesOffset], copyParams, padParams);
++        PipeMte2ToS();
++    }
++
++    __aicore__ inline int64_t ComputeLinearIndex(uint64_t rowIdx)
++    {
++        int64_t linearIndex = 0;
++        for (uint64_t dim = 0; dim < indexDim_; ++dim) {
++            int64_t idxValue = indicesInt64Local.GetValue(rowIdx * indexDim_ + dim);
++            int64_t stride = static_cast<int64_t>(indicesMask_[dim]);
++            linearIndex += idxValue * stride;
++        }
++        return linearIndex;
++    }
++
++    __aicore__ inline void ScatterUpdate(uint64_t rowIdx, int64_t linearIndex)
++    {
++        for (uint64_t tileIdx = 0; tileIdx < scatterTileNum_; ++tileIdx) {
++            uint64_t tileLength = (tileIdx == scatterTileNum_ - 1) ? scatterTileTail_ : scatterTileLength_;
++            uint64_t gmOffset = rowIdx * scatterLength_ + tileIdx * scatterTileLength_;
++            DataCopyExtParams updateCopyParams{1, static_cast<uint32_t>(tileLength * sizeof(T)), 0, 0, 0};
++            DataCopyPadExtParams<T> padParams{true, 0, 0, 0};
++            DataCopyPad(updateLocal, updatesGm_[gmOffset], updateCopyParams, padParams);
++            PipeMte2ToS();
++
++            uint64_t outOffset = ResolveOutOffset<isViewStride0>(static_cast<uint64_t>(linearIndex), scatterLength_,
++                                                                 firstDimStrideRows_, varStride0Elements_,
++                                                                 tileIdx * scatterTileLength_);
++            DataCopyExtParams outParams{1, static_cast<uint32_t>(tileLength * sizeof(T)), 0, 0, 0};
++            DataCopyPad(outputGm_[outOffset], updateLocal, outParams);
++            PipeMte3ToS();
++        }
++    }
++
++private:
++    GlobalTensor<int64_t> indicesGmInt64_;
++    GlobalTensor<T> updatesGm_;
++    GlobalTensor<T> outputGm_;
++
++    TBuf<TPosition::VECCALC> indicesBuf;
++    TBuf<TPosition::VECCALC> updateBuf;
++
++    LocalTensor<int64_t> indicesInt64Local;
++    LocalTensor<T> updateLocal;
++
++    uint64_t blockIdx_;
++    uint64_t computeRow_;
++    uint64_t start_;
++    uint64_t end_;
++    int64_t startInt64_;
++    int64_t endInt64_;
++
++    uint64_t indexDim_;
++    uint64_t blockLength_;
++    uint64_t blockNum_;
++    uint64_t blockRemainLength_;
++    uint64_t indicesMask_[8];
++
++    uint64_t scatterLength_;
++    uint64_t ubLengthForUpdates_;
++    uint64_t scatterTileNum_;
++    uint64_t scatterTileLength_;
++    uint64_t scatterTileTail_;
++    uint64_t varStride0Elements_;
++    uint64_t firstDimStrideRows_;
++};
++
++} // namespace ScatterNdUpdate
+diff --git a/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_linear_index.h b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_linear_index.h
+new file mode 100644
+index 00000000..4658ab5a
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_linear_index.h
+@@ -0,0 +1,288 @@
++/**
++ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file scatter_nd_update_linear_index.h
++ * \brief LinearIndex Kernel
++ */
++
++#include "kernel_operator.h"
++#include "kernel_tiling/kernel_tiling.h"
++#include "scatter_nd_update_common.h"
++
++namespace ScatterNdUpdate {
++
++template <bool isSort, typename IndicesT = int>
++class LinearIndexKernel {
++public:
++    __aicore__ inline LinearIndexKernel() = delete;
++    __aicore__ inline LinearIndexKernel(GM_ADDR indices, GM_ADDR workSpace,
++                                        const ScatterNdUpdateSkArch22TilingData& tiling, TPipe& pipe)
++    {
++        InitParams(tiling);
++        InitBuffers(pipe);
++        SetGmAddr(indices, workSpace, tiling);
++    }
++
++    __aicore__ inline void InitParams(const ScatterNdUpdateSkArch22TilingData& tiling)
++    {
++        blockIdx_ = GetBlockIdx();
++        frontCoreNum_ = tiling.linearIndexTiling.frontCoreNum;
++        tailCoreNum_ = tiling.linearIndexTiling.tailCoreNum;
++        frontBlockNum_ = tiling.linearIndexTiling.frontBlockNum;
++        tailBlockNum_ = tiling.linearIndexTiling.tailBlockNum;
++        if (blockIdx_ >= frontCoreNum_) {
++            computeNum_ = tailBlockNum_;
++        } else {
++            computeNum_ = frontBlockNum_;
++        }
++        ubSize_ = tiling.linearIndexTiling.ubSize;
++        coreNum_ = tiling.linearIndexTiling.coreNum;
++        blockNum_ = tiling.linearIndexTiling.blockNum;
++        blockLength_ = tiling.linearIndexTiling.blockLength;
++        blockRemainLength_ = tiling.linearIndexTiling.blockRemainLength;
++        indexDim_ = tiling.linearIndexTiling.indexDim;
++        indicesMask_ = tiling.linearIndexTiling.indicesMask;
++    }
++
++    template <bool isInt64, bool needSort>
++    __aicore__ inline void InitBuffersUnified()
++    {
++        uint64_t offset = 0;
++        indicesLocal = allUbLocal[offset];
++        offset += blockLength_;
++        uint64_t indicesOffset = offset;
++        if constexpr (isInt64) {
++            indicesInt64Local = allUbLocal[offset].ReinterpretCast<int64_t>();
++            indicesOriginLocal = allUbLocal[offset];
++            offset += blockLength_ * indexDim_ * 2;
++        } else {
++            indicesOriginLocal = allUbLocal[offset];
++            offset += blockLength_ * indexDim_;
++        }
++        addTmpLocal = allUbLocal[offset];
++        offset += blockLength_;
++        rangeLocal = allUbLocal[offset];
++        offset += blockLength_;
++        if constexpr (isSort) {
++            resLocal = allUbLocal[indicesOffset].ReinterpretCast<float>();
++            indicesOffset += blockLength_ * 2;
++            posIdxLocal = allUbLocal[indicesOffset];
++            indicesOffset += blockLength_;
++            sortTmpLocal = allUbLocal[indicesOffset].ReinterpretCast<float>();
++        }
++    }
++
++    __aicore__ inline void InitBuffers(TPipe& pipe)
++    {
++        pipe.InitBuffer(allUbBuf, ubSize_);
++        allUbLocal = allUbBuf.Get<int>();
++        if constexpr (isSort) {
++            if constexpr (std::is_same_v<IndicesT, int64_t>) {
++                InitBuffersUnified<true, true>();
++            } else {
++                InitBuffersUnified<false, true>();
++            }
++        } else {
++            if constexpr (std::is_same_v<IndicesT, int64_t>) {
++                InitBuffersUnified<true, false>();
++            } else {
++                InitBuffersUnified<false, false>();
++            }
++        }
++    }
++
++    __aicore__ inline void SetGmAddr(GM_ADDR indices, GM_ADDR workSpace, const ScatterNdUpdateSkArch22TilingData& tiling)
++    {
++        indiceAddrOffset_ = blockIdx_ < tiling.linearIndexTiling.frontCoreNum ?
++                                tiling.linearIndexTiling.frontBlockNum * blockLength_ * blockIdx_ :
++                                tiling.linearIndexTiling.frontCoreNum * tiling.linearIndexTiling.frontBlockNum *
++                                        blockLength_ +
++                                    (blockIdx_ - tiling.linearIndexTiling.frontCoreNum) *
++                                        tiling.linearIndexTiling.tailBlockNum * blockLength_;
++
++        sortedIndicesGm_.SetGlobalBuffer((__gm__ int*)workSpace + indiceAddrOffset_);
++        if constexpr (isSort) {
++            posIndicesGm_.SetGlobalBuffer((__gm__ int*)workSpace + tiling.linearIndexTiling.sortWorkspace +
++                                          indiceAddrOffset_);
++        }
++        if constexpr (std::is_same_v<IndicesT, int64_t>) {
++            indicesGmInt64_.SetGlobalBuffer((__gm__ int64_t*)indices + indiceAddrOffset_ * indexDim_);
++        } else {
++            indicesGm_.SetGlobalBuffer((__gm__ int*)indices + indiceAddrOffset_ * indexDim_);
++        }
++    }
++
++    __aicore__ inline void Process()
++    {
++        if constexpr (isSort) {
++            for (uint64_t i = 0; i < computeNum_; i++) {
++                ProcessOneWithSort(i, false);
++            }
++            uint64_t lastActiveCore = (blockNum_ == 0) ?
++                                          0 :
++                                          (tailCoreNum_ == 0 ? frontCoreNum_ - 1 : frontCoreNum_ + tailCoreNum_ - 1);
++            if (blockIdx_ == lastActiveCore && blockRemainLength_ != 0) {
++                ProcessOneWithSort(computeNum_, true);
++            }
++        } else {
++            for (uint64_t i = 0; i < computeNum_; i++) {
++                ProcessOne(i, false);
++            }
++            uint64_t lastActiveCore = (blockNum_ == 0) ?
++                                          0 :
++                                          (tailCoreNum_ == 0 ? frontCoreNum_ - 1 : frontCoreNum_ + tailCoreNum_ - 1);
++            if (blockIdx_ == lastActiveCore && blockRemainLength_ != 0) {
++                ProcessOne(computeNum_, true);
++            }
++        }
++    }
++
++    __aicore__ inline void ProcessOne(uint64_t idx, bool isTail)
++    {
++        CopyIn(idx, isTail);
++        if constexpr (std::is_same_v<IndicesT, int64_t>) {
++            CastToInt32(idx, isTail);
++        }
++        Compute4LinearIndex(idx, isTail);
++        CopyOut(idx, isTail);
++    }
++
++    __aicore__ inline void ProcessOneWithSort(uint64_t idx, bool isTail)
++    {
++        CopyIn(idx, isTail);
++        if constexpr (std::is_same_v<IndicesT, int64_t>) {
++            CastToInt32(idx, isTail);
++        }
++        Compute4LinearIndex(idx, isTail);
++        ComputeForSort(idx, isTail);
++        CopyOut(idx, isTail);
++    }
++
++    __aicore__ inline void CopyIn(uint64_t process, bool isTail)
++    {
++        uint64_t indicesOffset = process * blockLength_ * indexDim_;
++        uint64_t copyRow = isTail ? blockRemainLength_ : blockLength_;
++
++        if constexpr (std::is_same_v<IndicesT, int64_t>) {
++            DataCopyExtParams copyParams{1, static_cast<uint32_t>(copyRow * indexDim_ * sizeof(int64_t)), 0, 0, 0};
++            DataCopyPadExtParams<int64_t> padParams{true, 0, 0, 0};
++            DataCopyPad(indicesInt64Local, indicesGmInt64_[indicesOffset], copyParams, padParams);
++        } else {
++            DataCopyExtParams copyParams{1, static_cast<uint32_t>(copyRow * indexDim_ * sizeof(int)), 0, 0, 0};
++            DataCopyPadExtParams<int> padParams{true, 0, 0, 0};
++            DataCopyPad(indicesOriginLocal, indicesGm_[indicesOffset], copyParams, padParams);
++        }
++        PipeMte2ToS();
++    }
++
++    __aicore__ inline void CastToInt32(uint64_t process, bool isTail)
++    {
++        uint64_t computeRow = isTail ? blockRemainLength_ : blockLength_;
++        uint64_t totalElements = computeRow * indexDim_;
++        Cast(indicesOriginLocal, indicesInt64Local, RoundMode::CAST_NONE, totalElements);
++        PipeBarrier<PIPE_V>();
++    }
++
++    __aicore__ inline void Compute4LinearIndex(uint64_t process, bool isTail)
++    {
++        uint64_t computeRow = isTail ? blockRemainLength_ : blockLength_;
++        ComputeLinearIndexFromIndices(indicesLocal, indicesOriginLocal, addTmpLocal, rangeLocal, indicesMask_,
++                                      indexDim_, computeRow);
++        if constexpr (!isSort) {
++            PipeVToMte3();
++        }
++    }
++
++    __aicore__ inline void ComputeForSort(uint64_t process, bool isTail)
++    {
++        LocalTensor<float> indicesLocalFp32 = indicesLocal.ReinterpretCast<float>();
++        uint64_t computeRow = isTail ? blockRemainLength_ : blockLength_;
++        uint64_t computeRowAligned = (computeRow + ALIGNED_BLOCK_NUM - 1) & ~(ALIGNED_BLOCK_NUM - 1);
++        uint64_t repeatTimes = computeRowAligned / ALIGNED_BLOCK_NUM;
++
++        uint64_t repeatId = computeRow / ALIGNED_BLOCK_NUM;
++        uint64_t repeatRemain = computeRow % ALIGNED_BLOCK_NUM;
++        int addValue = indiceAddrOffset_ + process * blockLength_;
++
++        Cast(indicesLocalFp32, indicesLocal, RoundMode::CAST_ROUND, computeRowAligned);
++        if (repeatRemain != 0) {
++            // 对齐处理：不足32的部分设为-1
++            Duplicate<int>(rangeLocal, -1, (uint32_t)ALIGNED_BLOCK_NUM);
++            PipeBarrier<PIPE_V>();
++            Cast(rangeLocal, indicesLocalFp32[ALIGNED_BLOCK_NUM * repeatId], RoundMode::CAST_ROUND,
++                 (uint32_t)repeatRemain);
++            PipeBarrier<PIPE_V>();
++            Cast(indicesLocalFp32[ALIGNED_BLOCK_NUM * repeatId], rangeLocal, RoundMode::CAST_ROUND,
++                 (uint32_t)ALIGNED_BLOCK_NUM);
++            PipeBarrier<PIPE_V>();
++        }
++        Duplicate<int>(posIdxLocal, -1, computeRowAligned);
++        PipeBarrier<PIPE_V>();
++        CreateVecIndex<int>(posIdxLocal, 0U, computeRow);
++        LocalTensor<uint32_t> posIdxULocal = posIdxLocal.ReinterpretCast<uint32_t>();
++        PipeBarrier<PIPE_V>();
++        Sort<float, true>(resLocal, indicesLocalFp32, posIdxULocal, sortTmpLocal, repeatTimes);
++        PipeBarrier<PIPE_V>();
++        Extract(indicesLocalFp32, posIdxULocal, resLocal, repeatTimes);
++        PipeBarrier<PIPE_V>();
++        Cast(indicesLocal, indicesLocalFp32, RoundMode::CAST_ROUND, computeRowAligned);
++        PipeBarrier<PIPE_V>();
++        Adds(posIdxLocal, posIdxLocal, addValue, computeRow);
++        PipeBarrier<PIPE_V>();
++        PipeVToMte3();
++    }
++
++    __aicore__ inline void CopyOut(uint64_t process, bool isTail)
++    {
++        uint64_t outOffset = process * blockLength_;
++        uint64_t copyRow = isTail ? blockRemainLength_ : blockLength_;
++        DataCopyExtParams copyParams{1, static_cast<uint32_t>(copyRow * sizeof(int)), 0, 0, 0};
++        DataCopyPad(sortedIndicesGm_[outOffset], indicesLocal, copyParams);
++        if constexpr (isSort) {
++            DataCopyPad(posIndicesGm_[outOffset], posIdxLocal, copyParams);
++        }
++        PipeMte3ToS();
++    }
++
++private:
++    GlobalTensor<int> indicesGm_;
++    GlobalTensor<int64_t> indicesGmInt64_;
++    GlobalTensor<int> sortedIndicesGm_;
++    GlobalTensor<int> posIndicesGm_;
++    TBuf<TPosition::VECCALC> allUbBuf;
++
++    LocalTensor<int> allUbLocal;
++    LocalTensor<int> indicesLocal;
++    LocalTensor<int> indicesOriginLocal;
++    LocalTensor<int64_t> indicesInt64Local;
++    LocalTensor<int> addTmpLocal;
++    LocalTensor<int> rangeLocal;
++    LocalTensor<int> posIdxLocal;
++    LocalTensor<float> sortTmpLocal;
++    LocalTensor<float> resLocal;
++
++    uint64_t ubSize_;
++    uint64_t coreNum_;
++    uint64_t blockIdx_;
++    uint64_t indexDim_;
++    uint64_t computeNum_;
++    uint64_t blockNum_;
++    uint64_t blockLength_;
++    uint64_t blockRemainLength_;
++    uint64_t frontCoreNum_;
++    uint64_t tailCoreNum_;
++    uint64_t frontBlockNum_;
++    uint64_t tailBlockNum_;
++    const uint64_t* indicesMask_;
++    uint64_t indiceAddrOffset_;
++};
++
++} // namespace ScatterNdUpdate
+diff --git a/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_no_sort.h b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_no_sort.h
+new file mode 100644
+index 00000000..bf264253
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_kernel/arch22/scatter_nd_update_no_sort.h
+@@ -0,0 +1,151 @@
++/**
++ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file scatter_nd_update_no_sort.h
++ * \brief Scatter Kernel (NoSort)
++ */
++
++#include "kernel_operator.h"
++#include "kernel_tiling/kernel_tiling.h"
++#include "scatter_nd_update_common.h"
++
++namespace ScatterNdUpdate {
++
++constexpr uint64_t ALIGNED_SIZE_INDEX = 8;
++
++template <typename T, bool isViewStride0 = false>
++class ScatterNdUpdateKernelNoSort {
++public:
++    __aicore__ inline ScatterNdUpdateKernelNoSort() = delete;
++    __aicore__ inline ScatterNdUpdateKernelNoSort(GM_ADDR updates, GM_ADDR output, GM_ADDR workSpace,
++                                                  const ScatterNdUpdateSkArch22TilingData& tiling, TPipe& pipe)
++    {
++        InitParam(tiling);
++        InitBuffers(pipe);
++        SetGmAddr(updates, output, workSpace, tiling);
++    }
++
++    __aicore__ inline void InitParam(const ScatterNdUpdateSkArch22TilingData& tiling)
++    {
++        blockIdx_ = GetBlockIdx();
++        CalcBlockDistribution(blockIdx_, tiling.scatterTiling.frontNum, tiling.scatterTiling.frontRow,
++                              tiling.scatterTiling.tailRow, computeRow_, start_);
++        end_ = start_ + computeRow_;
++        totalIndexRow_ = tiling.linearIndexTiling.blockNum * tiling.linearIndexTiling.blockLength +
++                         tiling.linearIndexTiling.blockRemainLength;
++
++        scatterLength_ = tiling.scatterTiling.scatterLength;
++        scatterAlignLength_ = tiling.scatterTiling.scatterAlignLength;
++        ubLengthForUpdates_ = tiling.scatterTiling.ubLengthForUpdates;
++        scatterTileNum_ = tiling.scatterTiling.scatterTileNum;
++        scatterTileLength_ = tiling.scatterTiling.scatterTileLength;
++        scatterTileTail_ = tiling.scatterTiling.scatterTileTail;
++        scatterTileAlignLength_ = tiling.scatterTiling.scatterTileAlignLength;
++
++        varStride0Elements_ = tiling.viewTiling.varStride0Elements;
++        firstDimStrideRows_ = tiling.viewTiling.firstDimStrideRows;
++
++        CalcIndexTileParams();
++    }
++
++    __aicore__ inline void CalcIndexTileParams()
++    {
++        uint64_t ubSizeBytes = ubLengthForUpdates_ * sizeof(T);
++        uint64_t updateSizeBytes = scatterTileLength_ * sizeof(T);
++        uint64_t remainBytes = ubSizeBytes - updateSizeBytes;
++        indexTileLength_ = (remainBytes / sizeof(int) / ALIGNED_SIZE_INDEX) * ALIGNED_SIZE_INDEX;
++        if (indexTileLength_ == 0) {
++            indexTileLength_ = ALIGNED_SIZE_INDEX;
++        }
++        indexTileNum_ = (totalIndexRow_ + indexTileLength_ - 1) / indexTileLength_;
++        indexTileTail_ = totalIndexRow_ - (indexTileNum_ - 1) * indexTileLength_;
++    }
++
++    __aicore__ inline void InitBuffers(TPipe& pipe)
++    {
++        pipe.InitBuffer(indexQue_, DOUBLE_BUFFER, indexTileLength_ * sizeof(int));
++        pipe.InitBuffer(updateQue_, DOUBLE_BUFFER, scatterTileLength_ * sizeof(T));
++    }
++
++    __aicore__ inline void SetGmAddr(GM_ADDR updates, GM_ADDR output, GM_ADDR workSpace,
++                                     const ScatterNdUpdateSkArch22TilingData& tiling)
++    {
++        linearIndicesGm_.SetGlobalBuffer((__gm__ int*)workSpace);
++        updatesGm_.SetGlobalBuffer((__gm__ T*)updates);
++        outputGm_.SetGlobalBuffer((__gm__ T*)output);
++    }
++
++    __aicore__ inline void Process()
++    {
++        for (uint64_t tileIdx = 0; tileIdx < indexTileNum_; ++tileIdx) {
++            uint64_t curTileLen = (tileIdx == indexTileNum_ - 1) ? indexTileTail_ : indexTileLength_;
++            uint64_t gmOffset = tileIdx * indexTileLength_;
++
++            LocalTensor<int> indexLocal = indexQue_.AllocTensor<int>();
++            DataCopyExtParams indexCopyParams{1, static_cast<uint32_t>(curTileLen * sizeof(int)), 0, 0, 0};
++            DataCopyPadExtParams<int> padParams{true, 0, 0, 0};
++            DataCopyPad(indexLocal, linearIndicesGm_[gmOffset], indexCopyParams, padParams);
++            indexQue_.EnQue(indexLocal);
++            PipeMte2ToS();
++
++            LocalTensor<int> indexData = indexQue_.DeQue<int>();
++            for (uint64_t i = 0; i < curTileLen; ++i) {
++                int64_t linearIndex = static_cast<int64_t>(indexData.GetValue(i));
++                if (linearIndex >= (int64_t)start_ && linearIndex < (int64_t)end_) {
++                    uint64_t idx = gmOffset + i;
++                    ProcessOneIndex(idx, linearIndex);
++                }
++            }
++            indexQue_.FreeTensor<int>(indexLocal);
++        }
++    }
++
++    __aicore__ inline void ProcessOneIndex(uint64_t idx, int64_t linearIndex)
++    {
++        for (uint64_t tileIdx = 0; tileIdx < scatterTileNum_; ++tileIdx) {
++            uint64_t tileLength = (tileIdx == scatterTileNum_ - 1) ? scatterTileTail_ : scatterTileLength_;
++
++            LocalTensor<T> updateLocal = updateQue_.AllocTensor<T>();
++            uint64_t gmOffset = idx * scatterLength_ + tileIdx * scatterTileLength_;
++            DoScatterCopy<T, isViewStride0>(updateLocal, updatesGm_, outputGm_, gmOffset, tileLength, linearIndex,
++                                            tileIdx, scatterTileLength_, firstDimStrideRows_, varStride0Elements_,
++                                            scatterLength_);
++            updateQue_.FreeTensor<T>(updateLocal);
++        }
++    }
++
++private:
++    GlobalTensor<int> linearIndicesGm_;
++    GlobalTensor<T> updatesGm_;
++    GlobalTensor<T> outputGm_;
++    TQue<TPosition::VECOUT, DOUBLE_BUFFER> indexQue_;
++    TQue<TPosition::VECOUT, DOUBLE_BUFFER> updateQue_;
++
++    uint64_t blockIdx_;
++    uint64_t computeRow_;
++    uint64_t start_;
++    uint64_t end_;
++    uint64_t totalIndexRow_;
++    uint64_t scatterLength_;
++    uint64_t scatterAlignLength_;
++    uint64_t ubLengthForUpdates_;
++    uint64_t scatterTileNum_;
++    uint64_t scatterTileLength_;
++    uint64_t scatterTileTail_;
++    uint64_t scatterTileAlignLength_;
++    uint64_t indexTileLength_;
++    uint64_t indexTileNum_;
++    uint64_t indexTileTail_;
++    uint64_t varStride0Elements_;
++    uint64_t firstDimStrideRows_;
++};
++
++} // namespace ScatterNdUpdate
+diff --git a/csrc/moe/scatter_nd_update_sk/op_kernel/scatter_nd_update_sk.cpp b/csrc/moe/scatter_nd_update_sk/op_kernel/scatter_nd_update_sk.cpp
+new file mode 100644
+index 00000000..9a53b067
+--- /dev/null
++++ b/csrc/moe/scatter_nd_update_sk/op_kernel/scatter_nd_update_sk.cpp
+@@ -0,0 +1,103 @@
++/**
++ * Copyright (c) 2025-2026 Huawei Technologies Co., Ltd.
++ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
++ * CANN Open Software License Agreement Version 2.0 (the "License").
++ * Please refer to the License for details. You may not use this file except in compliance with the License.
++ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
++ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
++ * See LICENSE in the root of the software repository for the full text of the License.
++ */
++
++/*!
++ * \file scatter_nd_update.cpp
++ * \brief scatter_nd_update arch22 kernel entry
++ */
++#include "./arch22/scatter_nd_update.h"
++#include "./arch22/scatter_nd_update_linear_index.h"
++#include "./arch22/scatter_nd_update_no_sort.h"
++#include "./arch22/scatter_nd_update_large_index.h"
++
++using namespace ScatterNdUpdate;
++
++template <typename VarDtype, template <typename, bool> class ScatterKernelT>
++__aicore__ inline void RunScatterAfterSync(GM_ADDR updates, GM_ADDR varRef, GM_ADDR workspace,
++                                           const ScatterNdUpdateSkArch22TilingData& tilingData, AscendC::TPipe& tpipe,
++                                           bool isView)
++{
++    AscendC::SyncAll();
++    tpipe.Destroy();
++    AscendC::TPipe pipe;
++    if (isView) {
++        ScatterKernelT<VarDtype, true> op2(updates, varRef, workspace, tilingData, pipe);
++        op2.Process();
++    } else {
++        ScatterKernelT<VarDtype, false> op2(updates, varRef, workspace, tilingData, pipe);
++        op2.Process();
++    }
++}
++
++template <typename VarDtype, bool IsSort, typename IdxDtype, template <typename, bool> class ScatterKernelT>
++__aicore__ inline void RunLinearIndexAndScatter(GM_ADDR indices, GM_ADDR updates, GM_ADDR varRef, GM_ADDR workspace,
++                                                const ScatterNdUpdateSkArch22TilingData& tilingData,
++                                                AscendC::TPipe& tpipe, bool isView)
++{
++    ScatterNdUpdate::LinearIndexKernel<IsSort, IdxDtype> op1(indices, workspace, tilingData, tpipe);
++    op1.Process();
++    RunScatterAfterSync<VarDtype, ScatterKernelT>(updates, varRef, workspace, tilingData, tpipe, isView);
++}
++
++template <typename VarDtype>
++__aicore__ inline void RunLargeIndex(GM_ADDR indices, GM_ADDR updates, GM_ADDR varRef,
++                                     const ScatterNdUpdateSkArch22TilingData& tilingData, AscendC::TPipe& tpipe,
++                                     bool isView)
++{
++    if (isView) {
++        ScatterNdUpdate::LargeIndexKernel<VarDtype, true> op(indices, updates, varRef, tilingData, tpipe);
++        op.Process();
++    } else {
++        ScatterNdUpdate::LargeIndexKernel<VarDtype, false> op(indices, updates, varRef, tilingData, tpipe);
++        op.Process();
++    }
++}
++
++// NOTE: the build system passes --impl_mode=high_performance,optional (ascendc_bin_param_build.py),
++// which may define HIGH_PERFORMANCE=1. The HP kernel is intentionally NOT compiled/used here:
++// it skips SyncAll and is non-deterministic for duplicate indices (missed/polluted rows).
++// Always take the deterministic path: LinearIndex + Sort + Scatter with SyncAll.
++#ifdef HIGH_PERFORMANCE
++#undef HIGH_PERFORMANCE
++#endif
++
++extern "C" __global__ __aicore__ void scatter_nd_update_sk(GM_ADDR var, GM_ADDR indices, GM_ADDR updates, GM_ADDR varRef,
++                                                           GM_ADDR workspace, GM_ADDR tiling)
++{
++    if (workspace == nullptr) {
++        return;
++    }
++    GM_ADDR user = AscendC::GetUserWorkspace(workspace);
++    if (user == nullptr) {
++        return;
++    }
++    GET_TILING_DATA(tilingData, tiling);
++    AscendC::TPipe tpipe;
++#if (defined(DTYPE_VAR))
++    // tilingKey: indexType * 10 + sortFlag
++    // indexType: 1=int32, 2=int64(cast), 3=int64(large); sortFlag: 0=unsorted, 1=sorted
++    bool isView = tilingData.viewTiling.isViewStride0 != 0;
++    if (TILING_KEY_IS(11)) {
++        RunLinearIndexAndScatter<DTYPE_VAR, true, int, ScatterNdUpdate::ScatterNdUpdateKernel>(
++            indices, updates, varRef, workspace, tilingData, tpipe, isView);
++    } else if (TILING_KEY_IS(10)) {
++        RunLinearIndexAndScatter<DTYPE_VAR, false, int, ScatterNdUpdate::ScatterNdUpdateKernelNoSort>(
++            indices, updates, varRef, workspace, tilingData, tpipe, isView);
++    } else if (TILING_KEY_IS(21)) {
++        RunLinearIndexAndScatter<DTYPE_VAR, true, int64_t, ScatterNdUpdate::ScatterNdUpdateKernel>(
++            indices, updates, varRef, workspace, tilingData, tpipe, isView);
++    } else if (TILING_KEY_IS(20)) {
++        RunLinearIndexAndScatter<DTYPE_VAR, false, int64_t, ScatterNdUpdate::ScatterNdUpdateKernelNoSort>(
++            indices, updates, varRef, workspace, tilingData, tpipe, isView);
++    } else if (TILING_KEY_IS(30)) {
++        RunLargeIndex<DTYPE_VAR>(indices, updates, varRef, tilingData, tpipe, isView);
++    }
++#endif
++}
+diff --git a/csrc/torch_binding.cpp b/csrc/torch_binding.cpp
+index c9507a56..d8860c60 100644
+--- a/csrc/torch_binding.cpp
++++ b/csrc/torch_binding.cpp
+@@ -1947,6 +1947,17 @@ void npu_scatter_nd_update_v2(
+     return;
+ }
+ 
++void npu_scatter_nd_update_sk(
++    at::Tensor& var,
++    const at::Tensor& indices,
++    const at::Tensor& update)
++{
++    // construct the output tensor
++    at::IntArrayRef var_stride = var.strides();
++    EXEC_NPU_CMD(aclnnScatterNdUpdateSk, var, indices, update, var_stride);
++    return;
++}
++
+ std::tuple<at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_h(
+     const at::Tensor & k,
+     const at::Tensor & w,
+@@ -3077,6 +3088,13 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
+     );
+     ops.impl("npu_scatter_nd_update_v2", torch::kPrivateUse1, &vllm_ascend::npu_scatter_nd_update_v2);
+ 
++    ops.def(
++        "npu_scatter_nd_update_sk("
++                "Tensor(a!) var, Tensor indices, Tensor update"
++            ") -> ()"
++    );
++    ops.impl("npu_scatter_nd_update_sk", torch::kPrivateUse1, &vllm_ascend::npu_scatter_nd_update_sk);
++
+     // This operator is planned to be integrated into PTA in the near future.
+     // Once that happens, the implementation in csrc will be removed.
+     ops.def(
+diff --git a/csrc/torch_binding_meta.cpp b/csrc/torch_binding_meta.cpp
+index f336841a..20867e52 100644
+--- a/csrc/torch_binding_meta.cpp
++++ b/csrc/torch_binding_meta.cpp
+@@ -1454,6 +1454,14 @@ void npu_scatter_nd_update_v2_meta(
+     return;
+ }
+ 
++void npu_scatter_nd_update_sk_meta(
++    at::Tensor& var,
++    const at::Tensor& indices,
++    const at::Tensor& update)
++{
++    return;
++}
++
+ 
+ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_mla_prolog_v3_meta(
+     const at::Tensor &token_x,
+@@ -2021,6 +2029,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
+     ops.impl("indexer_compress_epilog_v2", &vllm_ascend::meta::indexer_compress_epilog_v2_meta);
+     ops.impl("npu_dequant_swiglu_quant", &vllm_ascend::meta::npu_dequant_swiglu_quant_meta);
+     ops.impl("npu_scatter_nd_update_v2", &vllm_ascend::meta::npu_scatter_nd_update_v2_meta);
++    ops.impl("npu_scatter_nd_update_sk", &vllm_ascend::meta::npu_scatter_nd_update_sk_meta);
+     // Lightning indexer quant
+     ops.impl("npu_lightning_indexer_quant", &vllm_ascend::meta::npu_lightning_indexer_quant_meta);
+     // MLA prolog (MlaPrologV3), Ascend950-only; name aligned with torch_npu
+diff --git a/tests/e2e/nightly/single_node/ops/singlecard_ops/test_scatter_nd_update_sk.py b/tests/e2e/nightly/single_node/ops/singlecard_ops/test_scatter_nd_update_sk.py
+new file mode 100644
+index 00000000..2ec6edc6
+--- /dev/null
++++ b/tests/e2e/nightly/single_node/ops/singlecard_ops/test_scatter_nd_update_sk.py
+@@ -0,0 +1,117 @@
++import gc
++import random
++
++import numpy as np
++import pytest
++import torch
++import torch_npu  # noqa: F401
++
++from vllm_ascend.utils import enable_custom_op
++
++enable_custom_op()
++
++seed = 45
++random.seed(seed)
++np.random.seed(seed)
++torch.manual_seed(seed)
++
++
++def scatter_nd_update_golden(var, indices, update):
++    """CPU reference of npu_scatter_nd_update_sk.
++
++    var/indices/update are CPU tensors. var is [a, b], indices is [n, 1],
++    update is [n, b]. Indices are unique (or updates for duplicated indices
++    are identical), so the row-by-row assignment is deterministic.
++    """
++    out = var.clone()
++    for i in range(indices.shape[0]):
++        out[int(indices[i, 0].item())] = update[i]
++    return out
++
++
++@pytest.mark.parametrize(
++    "a",
++    [16, 77],
++)
++@pytest.mark.parametrize(
++    "b",
++    [8, 128],
++)
++@pytest.mark.parametrize(
++    "var_dtype, idx_dtype",
++    [
++        (torch.float16, torch.int32),
++        (torch.bfloat16, torch.int64),
++        (torch.float32, torch.int32),
++        (torch.int8, torch.int64),
++    ],
++)
++@pytest.mark.parametrize(
++    "contiguous",
++    [True, False],
++)
++def test_scatter_nd_update_sk(a: int, b: int, var_dtype, idx_dtype, contiguous: bool):
++    n = max(1, a // 4)
++
++    # unique indices in [0, a)
++    idx = np.random.choice(a, size=n, replace=False)
++    indices_cpu = torch.from_numpy(idx.astype(np.int64)).view(-1, 1).to(idx_dtype)
++
++    if var_dtype == torch.int8:
++        update_cpu = torch.randint(-32, 32, (n, b), dtype=torch.int32).to(torch.int8)
++    else:
++        update_cpu = torch.randn(n, b, dtype=torch.float32).to(var_dtype)
++
++    # var is a non-contiguous view (rows of width b in a buffer of width 2*b)
++    # when contiguous=False, matching the real KV-cache layout.
++    row_stride = b if contiguous else 2 * b
++    var_cpu = torch.zeros(a, row_stride, dtype=var_dtype)[:, :b]
++
++    var_npu = var_cpu.clone().npu()
++    torch.ops._C_ascend.npu_scatter_nd_update_sk(var_npu, indices_cpu.npu(), update_cpu.npu())
++
++    golden = scatter_nd_update_golden(var_cpu, indices_cpu, update_cpu)
++    # pure data movement, bit-exact comparison
++    assert torch.equal(var_npu.cpu(), golden)
++
++    gc.collect()
++    torch.npu.empty_cache()
++    torch.npu.reset_peak_memory_stats()
++
++
++@pytest.mark.parametrize(
++    "var_dtype, idx_dtype",
++    [
++        (torch.float16, torch.int32),
++        (torch.bfloat16, torch.int64),
++        (torch.int8, torch.int64),
++    ],
++)
++@pytest.mark.parametrize(
++    "contiguous",
++    [True, False],
++)
++def test_scatter_nd_update_sk_duplicate_indices(var_dtype, idx_dtype, contiguous: bool):
++    """Duplicated indices take the sort path; the result is deterministic when
++    all updates for the same index are identical."""
++    a, b, n = 32, 64, 8
++    row = 7  # duplicated target row
++    indices_cpu = torch.full((n, 1), row, dtype=idx_dtype)
++
++    if var_dtype == torch.int8:
++        update_cpu = torch.randint(-32, 32, (1, b), dtype=torch.int32).to(torch.int8).repeat(n, 1)
++    else:
++        update_cpu = torch.randn(1, b, dtype=torch.float32).to(var_dtype).repeat(n, 1)
++
++    row_stride = b if contiguous else 2 * b
++    var_cpu = torch.zeros(a, row_stride, dtype=var_dtype)[:, :b]
++
++    var_npu = var_cpu.clone().npu()
++    torch.ops._C_ascend.npu_scatter_nd_update_sk(var_npu, indices_cpu.npu(), update_cpu.npu())
++
++    golden = scatter_nd_update_golden(var_cpu, indices_cpu, update_cpu)
++    assert torch.equal(var_npu.cpu(), golden)
++
++    gc.collect()
++    torch.npu.empty_cache()
++    torch.npu.reset_peak_memory_stats()
+diff --git a/vllm_ascend/device/device_op.py b/vllm_ascend/device/device_op.py
+index 03105c4a..8b7d5b60 100644
+--- a/vllm_ascend/device/device_op.py
++++ b/vllm_ascend/device/device_op.py
+@@ -709,7 +709,7 @@ class BaseDeviceAdaptor:
+     @staticmethod
+     def dsa_kv_compress_scatter(cache, x, slot_mapping):
+         """Scatter KV into cache. Non-A5: simple scatter of pre-quantized tensor."""
+-        torch.ops._C_ascend.npu_scatter_nd_update_v2(cache, slot_mapping, x)
++        torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, slot_mapping, x)
+ 
+     # ===== Indexer Quant + Scatter =====
+ 
+@@ -735,8 +735,8 @@ class BaseDeviceAdaptor:
+             kv_scale_out = kv_scale_out.unsqueeze(-1).to(torch.float16)
+             if kv_scale_out.ndim < 4:
+                 kv_scale_out = kv_scale_out.unsqueeze(-1)
+-            torch.ops._C_ascend.npu_scatter_nd_update_v2(indexer_k_cache, slot_mapping, kv_out)
+-            torch.ops._C_ascend.npu_scatter_nd_update_v2(indexer_scale_cache, slot_mapping, kv_scale_out)
++            torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_k_cache, slot_mapping, kv_out)
++            torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_scale_cache, slot_mapping, kv_scale_out)
+ 
+         return q, q_scale, kv_out, kv_scale_out
+ 
+@@ -749,7 +749,7 @@ class BaseDeviceAdaptor:
+             return None, None
+         kv_out, kv_scale = torch_npu.npu_dynamic_quant(kv, dst_type=torch.int8)
+         kv_scale = kv_scale.unsqueeze(-1)
+-        torch.ops._C_ascend.npu_scatter_nd_update_v2(indexer_k_cache, slot_mapping, kv_out)
++        torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_k_cache, slot_mapping, kv_out)
+         return kv_out, kv_scale
+ 
+     @staticmethod
+@@ -759,7 +759,7 @@ class BaseDeviceAdaptor:
+         kv_scale = kv_scale.to(torch.float16)
+         if kv_scale.ndim < 4:
+             kv_scale = kv_scale.unsqueeze(-1)
+-        torch.ops._C_ascend.npu_scatter_nd_update_v2(indexer_scale_cache, slot_mapping, kv_scale)
++        torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_scale_cache, slot_mapping, kv_scale)
+ 
+     @staticmethod
+     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
+@@ -772,8 +772,8 @@ class BaseDeviceAdaptor:
+         dummy_shape = (1, 1, 1, kv_dummy.shape[-1])
+         indexer_k_cache = torch.zeros(dummy_shape, dtype=kv_dummy.dtype, device=hidden_states.device)
+         indexer_scale_cache = torch.zeros(dummy_shape, dtype=torch.float16, device=hidden_states.device)
+-        torch.ops._C_ascend.npu_scatter_nd_update_v2(indexer_k_cache, slot_mapping, kv_dummy)
+-        torch.ops._C_ascend.npu_scatter_nd_update_v2(indexer_scale_cache, slot_mapping, kv_scale_dummy)
++        torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_k_cache, slot_mapping, kv_dummy)
++        torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_scale_cache, slot_mapping, kv_scale_dummy)
+ 
+     # ===== Lightning Indexer Dtype Prep =====
+ 

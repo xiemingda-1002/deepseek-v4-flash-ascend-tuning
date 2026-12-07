@@ -1,0 +1,20 @@
+diff --git a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h
+--- a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h
++++ b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h
+@@ -1107,8 +1107,15 @@
+             LocalTensor<float> tmpSortBuf = sortBuff[2 * cuS2LenVecAlign];
+             QLIV2ServiceVec::SortAll(sortBuff, tmpSortBuf, cuS2LenVecAlign);
+             PipeBarrier<PIPE_V>();
++            int32_t mergeSrcWidth = cuS2LenVecAlign;
++            if (constInfo_.candidateMode == CANDIDATE_MODE_OFF && constInfo_.sparseCount == 512 &&
++                cuS2LenVecAlign > topkWidth_) {
++                // Only the first topkWidth_ pairs survive the merge. A sorted
++                // tile suffix cannot precede its own prefix in those pairs.
++                mergeSrcWidth = topkWidth_;
++            }
+             QLIV2ServiceVec::MergeSort(globalTopkUb_[innerS1Idx * topkPairWidth_], topkWidth_, sortBuff,
+-                                       cuS2LenVecAlign, tmpSortBuf); // P3
++                                       mergeSrcWidth, tmpSortBuf);
+             PipeBarrier<PIPE_V>();
+             bool isS2End = cuBaseS2Idx + s2BaseSize_ >= cuRealAcSeq;
+             bool needCopyOutGm = blockS2StartIdx_ == 0 && isS2End;

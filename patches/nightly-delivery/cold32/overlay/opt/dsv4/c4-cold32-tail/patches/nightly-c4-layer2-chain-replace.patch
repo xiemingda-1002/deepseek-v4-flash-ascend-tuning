@@ -1,0 +1,350 @@
+diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
+index 39f61bc..4828629 100644
+--- a/vllm_ascend/attention/dsa_v1.py
++++ b/vllm_ascend/attention/dsa_v1.py
+@@ -50,6 +50,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
+     record_attention_compute_start,
+ )
+ from vllm_ascend.distributed.parallel_state import get_otp_group
++from vllm_ascend.models.deepseek_v4 import c4_layer2_replace
+ from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
+ from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
+ from vllm_ascend.ops.cv_linear import CVLinearWrapper
+@@ -2625,8 +2626,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+         if common_attn_metadata is None:
+             common_attn_metadata = layer_metadata.swa
+         actual_tokens = common_attn_metadata.num_actual_tokens
++        may_replace = c4_layer2_replace.ENABLED and ".layers.2." in layer_name and actual_tokens >= 8192
++        o_proj_input = None if may_replace else hidden_states.new_zeros(o_proj_input_shape)
+ 
+-        o_proj_input = hidden_states.new_zeros(o_proj_input_shape)
+         assert kv_cache is not None, "kv_cache tensor tuple must be provided."
+         wait_for_kv_layer_from_connector(layer_name)
+         cache_is_prepared = self._prepare_caches_before_attention(
+@@ -2649,6 +2651,29 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+             return output
+ 
+         req_metadata = _require_req_metadata(common_attn_metadata)
++        if (may_replace and req_metadata.xmd_c4_chain is not None
++                and _dsa_layout_kv(self.vllm_config) == "PA_ND"
++                and _dsa_swa_only_cmp_ratio(self.compress_ratio, self.vllm_config) == 4):
++            selection = c4_layer2_replace.candidate(
++                self, layer_name, common_attn_metadata, layer_metadata, actual_tokens,
++                o_proj_input_shape[0], get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE,
++                oproj_tp_enable(), cache_is_prepared,
++            )
++            if selection is not None:
++                attention = self._forward_attention(
++                    layer_name, hidden_states[:actual_tokens], kv_cache, layer_metadata,
++                    cache_is_prepared, c4_selection=selection,
++                )
++                latent = c4_layer2_replace.latent(
++                    self, attention, req_metadata.cos[layer_name], req_metadata.sin[layer_name],
++                    selection, actual_tokens, o_proj_input_shape[0],
++                )
++                output[...] = self.wo_b(latent)
++                maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
++                return output_padded
++
++        if o_proj_input is None:
++            o_proj_input = hidden_states.new_zeros(o_proj_input_shape)
+         o_proj_input[:actual_tokens] = self._forward_attention(
+             layer_name,
+             hidden_states[:actual_tokens],
+@@ -2771,6 +2796,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+         slot_mapping,
+         is_prefill=False,
+         tail_overlap_fn: Callable[[], CompressorForwardOutput] | None = None,
++        q_stripe: slice | None = None,
+     ):
+         """3-block multi-stream: 3-stage CV parallel + serial tail
+ 
+@@ -2828,7 +2854,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+ 
+         if is_prefill:
+             qr = self.q_norm(wq_a_result)
+-            q_b_quant, q_b_scale = self.cv_wq_b.quantize(qr)
++            q_b_quant, q_b_scale = self.cv_wq_b.quantize(qr if q_stripe is None else qr[q_stripe])
+             qr_pertoken_scale = None
+         elif is_w8a8:
+             qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
+@@ -2865,7 +2891,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+             )
+             self._write_kv_cache(swa_kv_cache, kv, slot_mapping, quantize=False)
+ 
+-        if is_prefill:
++        if q_stripe is not None:
++            q = c4_layer2_replace.project_q(self, q_b_quant, q_b_scale, hidden_states.dtype)
++        elif is_prefill:
+             q = self.cv_wq_b.matmul(q_b_quant, q_b_scale).unflatten(-1, (self.n_local_heads, self.head_dim))
+         elif is_w8a8:
+             q = torch_npu.npu_quant_matmul(
+@@ -2892,6 +2920,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+                 e_tail_overlap_done = torch.npu.current_stream().record_event()
+             tail_overlap_output = overlap_result, e_tail_overlap_done
+ 
++        if q_stripe is not None:
++            cos, sin = cos[q_stripe], sin[q_stripe]
+         q = DeviceOperator.apply_dsa_q_rms(q, self.eps, self.q_norm_without_weight)
+         torch.ops._C_ascend.inplace_partial_rotary_mul(
+             q.unsqueeze(1),
+@@ -2915,6 +2945,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+         state_cache: torch.Tensor,
+         compressor_overlap_output: CompressorOverlapOutput | None = None,
+         write_cache: bool = True,
++        c4_selection: c4_layer2_replace.Selection | None = None,
+     ) -> torch.Tensor | None:
+         """Update compressed caches and return Indexer top-k indices."""
+         compressor = self.compressor
+@@ -2952,6 +2983,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+                 compute_attention_compressed_kv=compute_attention_compressed_kv,
+                 scatter_attention_compressed_kv=scatter_attention_compressed_kv,
+                 aux_stream=dsv4_dsa_overlap_stream() if self.multistream_dsv4_dsa_overlap else None,
++                c4_chain=None if c4_selection is None else c4_selection.qli,
+             )
+             return self.indexer(
+                 hidden_states=hidden_states,
+@@ -2991,6 +3023,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+         kv_cache: tuple[torch.Tensor, ...],
+         layer_metadata: AscendDSALayerMetadata,
+         cache_is_prepared: bool = False,
++        *,
++        c4_selection: c4_layer2_replace.Selection | None = None,
+     ) -> torch.Tensor:
+         # DSA PCP sets cache_is_prepared after global cache updates and forces
+         # single-stream attention because there is no local KV update to overlap.
+@@ -3045,6 +3079,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+                 swa_req_metadata.slot_mapping,
+                 is_prefill=has_prefill,
+                 tail_overlap_fn=compressor_tail_fn,
++                q_stripe=None if c4_selection is None else slice(c4_selection.batch.first, c4_selection.batch.stop),
+             )
+         else:
+             compressor_overlap_output = None
+@@ -3073,6 +3108,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+                 state_cache=state_cache,
+                 compressor_overlap_output=compressor_overlap_output,
+                 write_cache=not cache_is_prepared,
++                c4_selection=c4_selection,
+             )
+ 
+         notify_kv_cache_written(layer_name)
+@@ -3132,6 +3168,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+                 assert compress_topk_idxs is not None
+                 attn_kwargs["cmp_sparse_indices"] = compress_topk_idxs
+ 
++        if c4_selection is not None:
++            attn_kwargs = c4_layer2_replace.local_sas_args(self, attn_kwargs, c4_selection)
+         if self.turboquant is not None:
+             q = self.turboquant.forward(q)
+         with attention_transfer_window():
+diff --git a/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py b/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py
+new file mode 100644
+index 0000000..f46c1ba
+--- /dev/null
++++ b/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py
+@@ -0,0 +1,113 @@
++"""Opt-in eager C4 replacement. The original replicated indexer remains intact."""
++from dataclasses import dataclass
++from typing import Any
++import os
++
++import torch
++import torch.distributed as dist
++import torch_npu
++
++ENABLED = os.environ.get("XMD_C4_LAYER2_REPLACE") == "1"
++
++
++@dataclass(frozen=True)
++class Selection:
++    batch: Any
++    qli: Any
++    c4: Any
++    swa: Any
++
++
++def candidate(impl, name, common, layer_metadata, tokens, physical, eager, otp, prepared):
++    req = common.req_metadata
++    swa_req = layer_metadata.swa.req_metadata
++    if (not ENABLED or os.environ.get("VLLM_ASCEND_ENABLE_FLASHCOMM1") != "1" or ".layers.2." not in name or impl.compress_ratio != 4 or tokens < 8192
++            or not common.num_prefills or not common.num_decodes or not eager or otp or prepared
++            or not impl.multistream_dsv4_dsa_overlap or impl.turboquant is not None
++            or getattr(impl, "enable_pcp_o_proj_weight_sharding", False)
++            or req is None or swa_req is None or layer_metadata.indexer is None
++            or req.cu_cmp_seqlen_list is not None or swa_req.vision_swa_indices is not None
++            or impl.window_size != 128
++            or swa_req.ori_win_left not in (None, 127) or swa_req.ori_win_right not in (None, 0)):
++        return None
++    cfg = impl.vllm_config
++    spec, parallel = cfg.speculative_config, cfg.parallel_config
++    if (not parallel.use_sequence_parallel_moe or getattr(parallel, "use_ubatching", False)
++            or getattr(parallel, "enable_dbo", False) or cfg.cache_config.enable_prefix_caching
++            or cfg.kv_transfer_config is not None or spec is None or spec.method != "dspark"
++            or spec.num_speculative_tokens != 7 or getattr(spec, "enable_adaptive_verification", False)
++            or getattr(cfg.model_config.hf_config, "use_index_cache", False)):
++        return None
++    weights = getattr(impl, "xmd_c4_shadow_weights", None)
++    scratch = getattr(impl, "xmd_c4_replace_scratch", None)
++    indexer_req = layer_metadata.indexer.compressor.cache.req_metadata
++    c4 = getattr(req, "xmd_c4_chain", None)
++    swa = getattr(swa_req, "xmd_c4_chain", None)
++    qli = getattr(indexer_req, "xmd_c4_chain", None)
++    if (weights is None or scratch is None or c4 is None or swa is None or qli is None
++            or c4.batch is not swa.batch or c4.batch is not qli.batch
++            or weights.group != c4.batch.group
++            or not tokens <= physical <= scratch[1].shape[0] * scratch[1].shape[1]):
++        return None
++    return Selection(c4.batch, qli, c4, swa)
++
++
++def reserve(impl, weights, max_rows):
++    if os.environ.get("XMD_C4_LAYER2_CHAIN_SHADOW") == "1":
++        raise ValueError("C4 replacement and the differential shadow are separate execution modes")
++    for name in ("XMD_QLI_TP8_ROW_PRODUCTION", "XMD_QLI_TP8_ROW_PADDING", "XMD_QLI_TP8_ROW_VERIFY"):
++        if os.environ.get(name) == "true":
++            raise ValueError("C4 replacement has its own local QLI dispatch")
++    # Seven physical padding rows cover the existing FC1 TP8 layout.
++    width = (max_rows + 7 + weights.group - 1) // weights.group
++    send = weights.o_weight.new_empty((weights.group, width, 1024))
++    impl.xmd_c4_replace_scratch = send, torch.empty_like(send)
++
++
++def project_q(impl, quant, pertoken, output_dtype):
++    weights = impl.xmd_c4_shadow_weights
++    return torch_npu.npu_quant_matmul(
++        quant, weights.q_weight, weights.q_scale, pertoken_scale=pertoken,
++        bias=None, output_dtype=output_dtype,
++    ).view(quant.shape[0], weights.group * 8, 512)
++
++
++def local_sas_args(impl, args, selection):
++    weights = impl.xmd_c4_shadow_weights
++    batch = selection.batch
++    return dict(args, cu_seqlens_q=batch.offsets, cu_seqlens_ori_kv=batch.offsets,
++                seqused_kv=batch.used, metadata=batch.sas_meta, sinks=weights.sinks,
++                ori_block_table=selection.swa.block_table,
++                cmp_block_table=selection.c4.block_table)
++
++
++def recover_padded(recv, rows, physical):
++    result = recv.view(-1, 1024)[:physical]
++    result[rows:].zero_()
++    return result
++
++
++def latent(impl, attention, cos, sin, selection, rows, physical):
++    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
++
++    stripe = selection.batch
++    weights = impl.xmd_c4_shadow_weights
++    n = stripe.stop - stripe.first
++    cos, sin = cos[stripe.first:stripe.stop], sin[stripe.first:stripe.stop]
++    negate = get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
++    torch.ops._C_ascend.inplace_partial_rotary_mul(
++        attention.unsqueeze(1), cos, sin if negate else -sin, rotary_mode="interleave",
++        partial_slice=[448, 512], negate_sin=negate,
++    )
++    local = torch_npu.npu_transpose_batchmatmul(
++        attention.view(n, weights.group, 4096), weights.o_weight, bias=None, scale=None,
++        perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2), batch_split_factor=1,
++    )
++    send, recv = (x.view(-1, 1024) for x in impl.xmd_c4_replace_scratch)
++    count = weights.group * stripe.width
++    packed = send[:count].view(weights.group, stripe.width, 1024)
++    packed[:, :n].copy_(local.transpose(0, 1))
++    if n < stripe.width:
++        packed[:, n:].zero_()
++    dist.all_to_all_single(recv[:count].view(-1), packed.view(-1), group=weights.comm)
++    return recover_padded(recv, rows, physical)
+diff --git a/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py b/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py
+index a9aa7ce..ce0ce80 100644
+--- a/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py
++++ b/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py
+@@ -1,6 +1,7 @@
+ """One-time checkpoint preparation for the opt-in layer-2 C4 shadow."""
+ from dataclasses import dataclass
+ import json
++import os
+ from pathlib import Path
+ 
+ import torch
+@@ -134,6 +135,10 @@ def prepare_layer2_shadow_weights(runner, group_value):
+     bytes_reserved = sum(x.numel() * x.element_size()
+                          for x in (q_weight, q_scale, o_weight, group_sinks))
+     # Startup-only synchronization. Persistent allocations are visible to KV profiling.
++    if os.environ.get("XMD_C4_LAYER2_REPLACE") == "1":
++        from vllm_ascend.models.deepseek_v4.c4_layer2_replace import reserve
++
++        reserve(impl, weights, cfg.scheduler_config.max_num_batched_tokens)
+     torch.npu.synchronize(qw.device)
+     impl.xmd_c4_shadow_weights = weights
+     init_logger(__name__).info("C4 layer-2 shadow weights ready group=%d rank=%d bytes=%d",
+diff --git a/vllm_ascend/models/deepseek_v4/indexer.py b/vllm_ascend/models/deepseek_v4/indexer.py
+index be3cc3e..aacc148 100644
+--- a/vllm_ascend/models/deepseek_v4/indexer.py
++++ b/vllm_ascend/models/deepseek_v4/indexer.py
+@@ -193,6 +193,7 @@ class IndexerOverlapPlan:
+     compute_attention_compressed_kv: typing.Callable[[], tuple[torch.Tensor, torch.Tensor]]
+     scatter_attention_compressed_kv: typing.Callable[[torch.Tensor, torch.Tensor], None]
+     aux_stream: torch.npu.Stream | None = None
++    c4_chain: typing.Any = None
+ 
+ 
+ class AscendIndexerOps:
+@@ -242,8 +243,13 @@ class AscendIndexerOps:
+         key_cache: torch.Tensor,
+         scale_cache: torch.Tensor,
+         metadata: typing.Any,
++        *,
++        c4_chain: typing.Any = None,
+     ) -> torch.Tensor:
+         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
++        if c4_chain is not None:
++            stripe = slice(c4_chain.batch.first, c4_chain.batch.stop)
++            query, weights, query_scale = query[stripe], weights[stripe], query_scale[stripe]
+         topk_idxs, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+             query=query,
+             key=key_cache,
+@@ -252,11 +258,11 @@ class AscendIndexerOps:
+             key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache),
+             topk=self.index_topk,
+             quant_mode=self.device_operator.get_dsa_indexer_quant_mode(),
+-            cu_seqlens_q=metadata.qli_cu_seqlens_q,
+-            seqused_k=metadata.qli_seqused_k,
+-            cmp_residual_k=metadata.qli_cmp_residual_k,
+-            block_table=metadata.block_table,
+-            metadata=metadata.qli_metadata,
++            cu_seqlens_q=metadata.qli_cu_seqlens_q if c4_chain is None else c4_chain.batch.offsets,
++            seqused_k=metadata.qli_seqused_k if c4_chain is None else c4_chain.batch.qli_used,
++            cmp_residual_k=metadata.qli_cmp_residual_k if c4_chain is None else c4_chain.batch.qli_residual,
++            block_table=metadata.block_table if c4_chain is None else c4_chain.block_table,
++            metadata=metadata.qli_metadata if c4_chain is None else c4_chain.batch.qli_meta,
+             layout_q="TND",
+             layout_k="PA_BBND",
+             mask_mode=3,
+@@ -475,6 +481,7 @@ class DeepseekV4Indexer(nn.Module):
+                     compressed_kv,
+                     compress_slot_mapping,
+                 ),
++                c4_chain=overlap_plan.c4_chain,
+             )
+         else:
+             topk_indices = self._select_topk_serial(
+@@ -626,6 +633,8 @@ class DeepseekV4Indexer(nn.Module):
+         metadata: AscendIndexerMetadata,
+         aux_stream: torch.npu.Stream,
+         scatter_attention_compressed_kv: typing.Callable[[], None],
++        *,
++        c4_chain: typing.Any = None,
+     ) -> torch.Tensor:
+         """Overlap Indexer selection inputs with caller-provided main-stream work."""
+         main_stream = torch.npu.current_stream()
+@@ -652,6 +661,7 @@ class DeepseekV4Indexer(nn.Module):
+             indexer_k_cache,
+             indexer_scale_cache,
+             cache_metadata,
++            c4_chain=c4_chain,
+         )
+ 
+     def _indexer_qkv_prepare(

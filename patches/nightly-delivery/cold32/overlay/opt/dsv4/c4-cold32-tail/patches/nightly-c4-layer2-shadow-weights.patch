@@ -1,0 +1,172 @@
+diff --git a/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py b/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py
+new file mode 100644
+index 0000000..a9aa7ce
+--- /dev/null
++++ b/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py
+@@ -0,0 +1,140 @@
++"""One-time checkpoint preparation for the opt-in layer-2 C4 shadow."""
++from dataclasses import dataclass
++import json
++from pathlib import Path
++
++import torch
++from safetensors import safe_open
++
++GROUP_ENV = "XMD_C4_SHADOW_WEIGHT_GROUP"
++_Q_PER_RANK, _O_PER_RANK, _HEADS_PER_RANK = 4096, 1024, 8
++_ND, _NZ = 2, 29
++
++
++@dataclass(frozen=True)
++class C4ShadowWeights:
++    group: int
++    first_rank: int
++    q_weight: torch.Tensor
++    q_scale: torch.Tensor
++    o_weight: torch.Tensor
++    sinks: torch.Tensor
++    comm: object
++
++
++def read_checkpoint(checkpoint, first, group):
++    """Read only the selected contiguous head-group span in checkpoint order."""
++    if group not in (2, 4, 8) or first < 0 or first % group or first + group > 8:
++        raise ValueError("invalid layer-2 C4 checkpoint subgroup")
++    index = json.loads((checkpoint / "quant_model_weights.safetensors.index.json").read_text())["weight_map"]
++
++    def read(name, shape, dtype, width):
++        key = "layers.2.attn." + name
++        with safe_open(checkpoint / index[key], framework="pt", device="cpu") as store:
++            tensor = store.get_slice(key)
++            if tuple(tensor.get_shape()) != shape:
++                raise ValueError(f"{key} checkpoint shape is {tensor.get_shape()}, expected {shape}")
++            result = tensor[first * width:(first + group) * width]
++        if result.dtype != dtype:
++            raise ValueError(f"{key} checkpoint dtype is {result.dtype}, expected {dtype}")
++        return result
++
++    qw = read("wq_b.weight", (32768, 1024), torch.int8, _Q_PER_RANK)
++    qs = read("wq_b.weight_scale", (32768, 1), torch.float32, _Q_PER_RANK).flatten().to(torch.bfloat16)
++    ow = read("wo_a.weight", (8192, 4096), torch.bfloat16, _O_PER_RANK)
++    sinks = read("attn_sink", (64,), torch.float32, _HEADS_PER_RANK)
++    if not torch.isfinite(qs).all() or not torch.isfinite(sinks).all():
++        raise ValueError("non-finite layer-2 C4 checkpoint scales or sinks")
++    return qw, qs, ow.view(group, _O_PER_RANK, _Q_PER_RANK), sinks
++
++
++def _validate_loaded(qw, qs, ow, sinks):
++    for name, value, shape, dtype in (
++        ("q weight", qw, (_O_PER_RANK, _Q_PER_RANK), torch.int8),
++        ("q scale", qs, (_Q_PER_RANK,), torch.bfloat16),
++        ("o weight", ow, (1, _Q_PER_RANK, _O_PER_RANK), torch.bfloat16),
++        ("sinks", sinks, (_HEADS_PER_RANK,), torch.float32),
++    ):
++        if value.shape != shape or value.dtype != dtype or value.device != qw.device:
++            raise ValueError(f"unexpected loaded C4 {name} contract: {tuple(value.shape)} {value.dtype}")
++
++
++def _validate_local_values(parts, slot, loaded):
++    qw, qs, ow, sinks = parts
++    q_span = slice(slot * _Q_PER_RANK, (slot + 1) * _Q_PER_RANK)
++    s_span = slice(slot * _HEADS_PER_RANK, (slot + 1) * _HEADS_PER_RANK)
++    references = (qw[q_span].T, qs[q_span], ow[slot:slot + 1].transpose(1, 2), sinks[s_span])
++    for name, expected, actual, storage_type in zip(
++        ("q weight", "q scale", "o weight", "sinks"),
++        references, loaded, (torch.int8, torch.int16, torch.int16, torch.int32),
++    ):
++        if not torch.equal(expected.contiguous().view(storage_type),
++                           actual.cpu().contiguous().view(storage_type)):
++            raise ValueError(f"loaded layer-2 C4 {name} differs from this checkpoint/rank")
++
++
++@torch.inference_mode()
++def prepare_layer2_shadow_weights(runner, group_value):
++    """Call once after native weight post-processing and before KV profiling."""
++    import torch.distributed as dist
++    import torch_npu
++    from vllm.distributed import get_tp_group
++    from vllm.logger import init_logger
++    from vllm_ascend.models.deepseek_v4.model import DeepseekV4Attention
++
++    if group_value not in ("2", "4", "8"):
++        raise ValueError(f"{GROUP_ENV} must be 2, 4 or 8")
++    group = int(group_value)
++    cfg = runner.vllm_config
++    parallel = cfg.parallel_config
++    topology = (parallel.tensor_parallel_size, parallel.data_parallel_size,
++                parallel.pipeline_parallel_size, parallel.prefill_context_parallel_size,
++                parallel.decode_context_parallel_size)
++    tp = get_tp_group()
++    if topology != (8, 1, 1, 1, 1) or dist.get_world_size() != 8 or list(tp.ranks) != list(range(8)):
++        raise ValueError("layer-2 C4 shadow requires contiguous single-node DP1 TP8 PP1 PCP1 DCP1")
++    layers = [layer for layer in runner.model.modules()
++              if isinstance(layer, DeepseekV4Attention) and layer.layer_idx == 2 and layer.compress_ratio == 4]
++    if len(layers) != 1:
++        raise ValueError("expected precisely one target C4 layer at model layer 2")
++    layer = layers[0]
++    impl = layer.dsa_attn.dsa_attn.impl
++    if getattr(impl, "xmd_c4_shadow_weights", None) is not None:
++        raise RuntimeError("layer-2 C4 shadow weights already prepared")
++    qw, qs, ow, sinks = layer.wq_b.weight, layer.wq_b.weight_scale, layer.wo_a.weight, layer.attn_sink
++    _validate_loaded(qw, qs, ow, sinks)
++    q_format = torch_npu.get_npu_format(qw)
++    if (q_format not in (_ND, _NZ) or torch_npu.get_npu_format(ow) != _ND
++            or qw.device.type != "npu" or layer.wq_b.bias is not None or layer.wo_a.bias is not None):
++        raise ValueError("layer-2 C4 shadow requires stock INT8 ND/NZ Q and unquantized BF16 ND O")
++
++    rank = tp.rank_in_group
++    first = rank // group * group
++    # All ranks create groups in the same order, before any rank-local I/O.
++    comm = tp.device_group
++    if group != 8:
++        for begin in range(0, 8, group):
++            subgroup = dist.new_group(list(range(begin, begin + group)), backend="hccl")
++            if begin == first:
++                comm = subgroup
++
++    parts = read_checkpoint(Path(cfg.model_config.model), first, group)
++    q_nd = torch_npu.npu_format_cast(qw, _ND) if q_format == _NZ else qw
++    _validate_local_values(parts, rank - first, (q_nd, qs, ow, sinks))
++    raw_q, raw_scale, raw_o, raw_sinks = parts
++    q_weight = raw_q.T.contiguous().to(qw.device)
++    if q_format == _NZ:
++        q_weight = torch_npu.npu_format_cast(q_weight, _NZ)
++    q_scale = raw_scale.to(qw.device)
++    o_weight = raw_o.transpose(1, 2).contiguous().to(qw.device)
++    group_sinks = raw_sinks.to(qw.device)
++    if torch_npu.get_npu_format(q_weight) != q_format or torch_npu.get_npu_format(o_weight) != _ND:
++        raise RuntimeError("layer-2 C4 shadow conversion did not preserve the native formats")
++    weights = C4ShadowWeights(group, first, q_weight, q_scale, o_weight, group_sinks, comm)
++    bytes_reserved = sum(x.numel() * x.element_size()
++                         for x in (q_weight, q_scale, o_weight, group_sinks))
++    # Startup-only synchronization. Persistent allocations are visible to KV profiling.
++    torch.npu.synchronize(qw.device)
++    impl.xmd_c4_shadow_weights = weights
++    init_logger(__name__).info("C4 layer-2 shadow weights ready group=%d rank=%d bytes=%d",
++                               group, rank, bytes_reserved)
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index a73591e..207a81a 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -18,6 +18,7 @@
+ #
+ 
+ import inspect
++import os
+ from contextlib import AbstractContextManager, contextmanager, nullcontext
+ from copy import deepcopy
+ from dataclasses import replace
+@@ -355,6 +356,13 @@ class NPUModelRunner(GPUModelRunner):
+             # memory profiling.
+             join_nz_warm_thread()
+ 
++        if (c4_shadow_group := os.environ.get("XMD_C4_SHADOW_WEIGHT_GROUP")):
++            if load_dummy_weights:
++                raise ValueError("C4 shadow weight validation requires real model weights")
++            from vllm_ascend.models.deepseek_v4.c4_shadow_weights import prepare_layer2_shadow_weights
++
++            prepare_layer2_shadow_weights(self, c4_shadow_group)
++
+         # In cudagraph modes the dumper must be started before graph capture so
+         # that aclgraph capture/replay is instrumented (v1 parity: v1 starts
+         # the dumper at the end of load_model).

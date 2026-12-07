@@ -1,0 +1,22 @@
+--- a/vllm_ascend/worker/v2/attn_utils.py
++++ b/vllm_ascend/worker/v2/attn_utils.py
+@@ -1283,4 +1283,19 @@
+         for layer_name, start, layer_size in dsv4_regions:
+             kv_cache_raw_tensors[layer_name] = dsv4_backing[start : start + layer_size]
++        if dsv4_backing.numel() > 1024 * 1024 * 1024:
++            base = dsv4_backing.data_ptr()
++            all_residues = sorted({(base + start) % 256 for _, start, _ in dsv4_regions})
++            wide_residues = sorted({
++                (base + start) % 256 for name, start, _ in dsv4_regions
++                if layer_kv_cache_spec[name].page_size_bytes == 32768
++            })
++            logger.info("XMD_ARENA_FORMAL %s", dict(
++                rank=torch.distributed.get_rank(), blocks=kv_cache_config.num_blocks,
++                base_mod=base % 256, all_region_mods=all_residues, wide_region_mods=wide_residues,
++                wide_regions=[(name,(base+start)%256) for name,start,_ in dsv4_regions
++                              if layer_kv_cache_spec[name].page_size_bytes == 32768],
++                backing=dsv4_backing.numel(),
++                group_tokens=[group.kv_cache_spec.block_size for group in kv_cache_config.kv_cache_groups],
++            ))
+ 
+     # vLLM #51718 changed every KVCacheTensor to describe a view into one

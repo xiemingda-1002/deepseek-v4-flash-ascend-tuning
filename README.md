@@ -18,3 +18,7 @@ python3 tools/probe-dual-length.py smoke.json --endpoint http://127.0.0.1:18731 
 - `tools/audit-triton-seed.py ROUND_DIR SEED.tar.gz` 以压测窗口的 Prometheus 快照时间为界，核对新增设备对象是否与种子逐字节一致。读取原热 64K 回执目录结构。
 - 有关实测数据、A/B 干扰项和适用条件，见 [调优笔记](https://github.com/xiemingda-1002/deepseek-v4-flash-ascend-tuning)。
 - [DSpark 首分歧诊断](dspark-first-divergence/) 用于非计分 FULL Q88/Q96 回放，记录 verifier 实际消费的 draft 和原生返回 token。比较时校验完整有序请求和 token 历史。该诊断工具需匹配固定的 runner 源码指纹。
+
+## 源码补丁
+
+[源码和补丁索引](patches/) 收录四档 Nightly 交付、热缓存共用服务实验及 0.26rc2 历史补丁。

@@ -1,0 +1,81 @@
+--- a/vllm_ascend/models/deepseek_v4/model.py
++++ b/vllm_ascend/models/deepseek_v4/model.py
+@@ -24,6 +24,7 @@
+ # limitations under the License.
+ #
+ import math
++import os
+ import typing
+ from collections.abc import Callable, Iterable
+ from itertools import islice
+@@ -929,6 +930,7 @@
+         # Aligned with upstream DeepSeekV4 (see vllm PR #50312).
+         spec_config = vllm_config.speculative_config
+         self._mtp_hidden_buffer: torch.Tensor | None = None
++        self._mtp_hidden_prefix: torch.Tensor | None = None
+         if (
+             get_pp_group().is_last_rank
+             and spec_config is not None
+@@ -942,6 +944,20 @@
+                 dtype=vllm_config.model_config.dtype,
+                 device=self.device,
+             )
++            parallel = vllm_config.parallel_config
++            if (
++                os.environ.get("XMD_DSV4_MTP_STASH_ALIAS") == "1"
++                and envs.VLLM_USE_V2_MODEL_RUNNER
++                and spec_config.method == "dspark"
++                and parallel.pipeline_parallel_size == 1
++                and parallel.prefill_context_parallel_size == 1
++            ):
++                capacity = min(
++                    self._mtp_hidden_buffer.shape[0],
++                    vllm_config.scheduler_config.max_num_seqs * (1 + spec_config.num_speculative_tokens),
++                )
++                self._mtp_hidden_prefix = self._mtp_hidden_buffer[:capacity]
++                assert self._mtp_hidden_prefix.data_ptr() == self._mtp_hidden_buffer.data_ptr()
+ 
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.embed_tokens(input_ids)
+@@ -961,6 +977,7 @@
+         positions: torch.Tensor,
+         intermediate_tensors: IntermediateTensors | None,
+         inputs_embeds: torch.Tensor | None = None,
++        mtp_stash_destination: torch.Tensor | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
+         pp_group = get_pp_group()
+         if pp_group.is_first_rank:
+@@ -1036,7 +1053,9 @@
+             hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
+ 
+         # Stash pre-hc_head residual for the MTP draft (captured copy_).
+-        if self._mtp_hidden_buffer is not None:
++        if mtp_stash_destination is not None:
++            mtp_stash_destination.copy_(hidden_states.flatten(1))
++        elif self._mtp_hidden_buffer is not None:
+             num_tokens = hidden_states.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+ 
+@@ -1148,8 +1167,20 @@
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
+-        hidden_states = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+-        return hidden_states
++        prefix = self.model._mtp_hidden_prefix
++        if prefix is None:
++            return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
++
++        # Select the view outside the compiled model. vLLM can drop symbolic
++        # shape guards, so branching on a symbolic row count inside it is unsafe.
++        assert positions.ndim == 1
++        rows = positions.shape[0]
++        storage = prefix if rows <= prefix.shape[0] else self.model._mtp_hidden_buffer
++        assert storage is not None and rows <= storage.shape[0]
++        return self.model(
++            input_ids, positions, intermediate_tensors, inputs_embeds,
++            mtp_stash_destination=storage[:rows],
++        )
+ 
+     def compute_logits(
+         self,

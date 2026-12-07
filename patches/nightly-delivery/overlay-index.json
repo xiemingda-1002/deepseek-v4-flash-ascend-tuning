@@ -1,0 +1,81 @@
+{
+  "cold32": {
+    "base_image": "sha256:33c68406037a27561e5f3952fe58630fc916f99188a217e4280c3643b6aa2ebf",
+    "patch_overlay_paths": [
+      "opt/dsv4/arena-build/arena-alignment.patch",
+      "opt/dsv4/c4-cold32-tail-prehc/stash-alias.patch",
+      "opt/dsv4/c4-cold32-tail/patches/nightly-c4-chain-layer-set.patch",
+      "opt/dsv4/c4-cold32-tail/patches/nightly-c4-chain-metadata.patch",
+      "opt/dsv4/c4-cold32-tail/patches/nightly-c4-layer2-chain-replace.patch",
+      "opt/dsv4/c4-cold32-tail/patches/nightly-c4-layer2-shadow-weights.patch",
+      "opt/dsv4/c4-cold32-tail/patches/nightly-c4-postload-memory-accounting.patch",
+      "opt/dsv4/c4-cold32-tail/patches/tail-merge.patch"
+    ],
+    "source_overlay_sha256": {
+      "vllm-ascend/vllm_ascend/attention/dsa_v1.py": "9a37ac01b8a5327e2f935861880dc62287dc344a6d2098b327e710a73465df93",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/c4_chain_layers.py": "325ee5aad0eeef07fcc7f0a52fe46b79ddbb7c06d84e534b90b34f337d46c574",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/c4_chain_metadata.py": "22b4dbc165b071454f57cfe86cd0f8bcb3646bcdc83d10dddeb5233c9d2a2529",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py": "2852777ba7ac0d4492b31a72867d4624102ad06f95c6ff4d557ee27bf88be2ce",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py": "ed3a744d11b899b5ed5a1bd053c98ea56cd8b53270a5ed5749e84230ee454d34",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/indexer.py": "506f7fe270b6303e89f4212831b8a2f3772a50a40656640660e0870d73587a18",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/kv_arena_alignment.py": "ce7b25f3e05bfd66987e57c7f92d865e65946fcc75485d2e53dce7144d9bec56",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/model.py": "9bf6d5348d0ea1271d6c22eedef009b5d6c47391bad6f8af989c47aa364ef4e8",
+      "vllm-ascend/vllm_ascend/patch/platform/patch_kv_cache_utils.py": "30908804e0cbf82a847df41df361f22e8d280435e67309520a72de78c196c13d",
+      "vllm-ascend/vllm_ascend/worker/v2/attn_utils.py": "dd7a2eff859ee083d4e14ab31160a2c60e0df26c98cf39bf65d352ffd9f26954",
+      "vllm-ascend/vllm_ascend/worker/v2/model_runner.py": "5f21535b55984e1b9f5d2b7a388d0253106ca8b33bc1877ce069a609ae953e75",
+      "vllm/vllm/v1/core/sched/scheduler.py": "fe126650f4628df745d378164bd4eb1dc34a9715675790aadb23cd0f6c11dbca"
+    }
+  },
+  "cold64": {
+    "base_image": "sha256:33c68406037a27561e5f3952fe58630fc916f99188a217e4280c3643b6aa2ebf",
+    "patch_overlay_paths": [
+      "opt/dsv4/c4-fixed16640/nightly-c4-chain-layer-set.patch",
+      "opt/dsv4/c4-fixed16640/nightly-c4-chain-metadata.patch",
+      "opt/dsv4/c4-fixed16640/nightly-c4-layer2-chain-replace.patch",
+      "opt/dsv4/c4-fixed16640/nightly-c4-layer2-shadow-weights.patch",
+      "opt/dsv4/c4-fixed16640/nightly-c4-multilayer-acceptance.patch",
+      "opt/dsv4/c4-fixed16640/nightly-c4-postload-memory-accounting.patch"
+    ],
+    "source_overlay_sha256": {
+      "vllm-ascend/vllm_ascend/attention/dsa_v1.py": "5da1b008b2b97694c566d05765cfeaf1af1217affea4e3c0a9f11a33fe5dc46d",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/c4_chain_layers.py": "325ee5aad0eeef07fcc7f0a52fe46b79ddbb7c06d84e534b90b34f337d46c574",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/c4_chain_metadata.py": "22b4dbc165b071454f57cfe86cd0f8bcb3646bcdc83d10dddeb5233c9d2a2529",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py": "0f0d1e08c30889163837e6dff191f9cec89f85036086fffc221d78b6c5ef62ac",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/c4_multilayer_acceptance.py": "8f5d54ade169d5dfe0a5bbd9f16c2f0ce33c8a3ed41f4987b8f1b4df0ca176dd",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py": "ed3a744d11b899b5ed5a1bd053c98ea56cd8b53270a5ed5749e84230ee454d34",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/indexer.py": "617bbcb207aca951ab5165f989a05a3ce159a6fce9633d64837d1b1d2d979168",
+      "vllm-ascend/vllm_ascend/worker/v2/aclgraph_utils.py": "3fa3f4eb965bbbcf03d413a9c1f27d5f838eb37e31d1bd5501cdf53fe627ba8d",
+      "vllm-ascend/vllm_ascend/worker/v2/attn_utils.py": "f42e1e902a267f7cff59a61d924d7880b74cd07686607a032793317ba7d20bf8",
+      "vllm-ascend/vllm_ascend/worker/v2/model_runner.py": "d728313786dd69c9a6ac1bc9ff8f2fbed8c62bc40bc2ed4870ecc9d4365b4206"
+    }
+  },
+  "hot32": {
+    "base_image": "sha256:33c68406037a27561e5f3952fe58630fc916f99188a217e4280c3643b6aa2ebf",
+    "patch_overlay_paths": [
+      "opt/dsv4/stash-alias.patch",
+      "opt/dsv4/tail-merge.patch"
+    ],
+    "source_overlay_sha256": {
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/model.py": "9bf6d5348d0ea1271d6c22eedef009b5d6c47391bad6f8af989c47aa364ef4e8",
+      "vllm/vllm/v1/core/sched/scheduler.py": "4806590df8774140688d42a877ef65efe2b466f0e5cff0a9549eb50994783a05"
+    }
+  },
+  "hot64": {
+    "base_image": "sha256:33c68406037a27561e5f3952fe58630fc916f99188a217e4280c3643b6aa2ebf",
+    "patch_overlay_paths": [
+      "diagnostic/arena-alignment.patch",
+      "diagnostic/arena-observe.patch",
+      "diagnostic/install-hot64.py",
+      "opt/dsv4/stash-alias.patch",
+      "opt/dsv4/tail-merge.patch",
+      "tmp/enable-hot64-prehc.py"
+    ],
+    "source_overlay_sha256": {
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/kv_arena_alignment.py": "ce7b25f3e05bfd66987e57c7f92d865e65946fcc75485d2e53dce7144d9bec56",
+      "vllm-ascend/vllm_ascend/models/deepseek_v4/model.py": "9bf6d5348d0ea1271d6c22eedef009b5d6c47391bad6f8af989c47aa364ef4e8",
+      "vllm-ascend/vllm_ascend/patch/platform/patch_kv_cache_utils.py": "92f3f6c0ccb050dc48fa6af92deef3d406b1eaad7c679c409d4adb30880381a3",
+      "vllm-ascend/vllm_ascend/worker/v2/attn_utils.py": "000686fb7e7f8fd056d9c7b9fb6716becab4f4531db7ebe4525631b4185213e2",
+      "vllm/vllm/v1/core/sched/scheduler.py": "4806590df8774140688d42a877ef65efe2b466f0e5cff0a9549eb50994783a05"
+    }
+  }
+}

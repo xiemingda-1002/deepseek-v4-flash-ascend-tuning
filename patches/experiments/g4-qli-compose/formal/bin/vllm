@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+python3 -B /xmd-g4-formal/install-observer.py
+python3 -B /xmd-g4-formal/install-qli-observer.py
+if [[ ${XMD_G4_FORMAL_APPLY_ONLY:-0} == 1 ]]; then
+    printf '%s\n' HOT64_G4_FORMAL_PREFLIGHT_PASS
+    exit 0
+fi
+exec "$XMD_G4_FORMAL_ORIGINAL_VLLM" "$@"

@@ -1,0 +1,334 @@
+diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
+index c905c3e..7476995 100644
+--- a/vllm_ascend/attention/dsa_v1.py
++++ b/vllm_ascend/attention/dsa_v1.py
+@@ -2630,7 +2630,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+         if common_attn_metadata is None:
+             common_attn_metadata = layer_metadata.swa
+         actual_tokens = common_attn_metadata.num_actual_tokens
+-        may_replace = c4_layer2_replace.ENABLED and ".layers.2." in layer_name and actual_tokens >= 8192
++        may_replace = (c4_layer2_replace.ENABLED and actual_tokens >= 8192
++                       and getattr(self, "xmd_c4_shadow_weights", None) is not None)
+         o_proj_input = None if may_replace else hidden_states.new_zeros(o_proj_input_shape)
+ 
+         assert kv_cache is not None, "kv_cache tensor tuple must be provided."
+@@ -2659,7 +2660,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+                 and _dsa_layout_kv(self.vllm_config) == "PA_ND"
+                 and _dsa_swa_only_cmp_ratio(self.compress_ratio, self.vllm_config) == 4):
+             selection = c4_layer2_replace.candidate(
+-                self, layer_name, common_attn_metadata, layer_metadata, actual_tokens,
++                self, common_attn_metadata, layer_metadata, actual_tokens,
+                 o_proj_input_shape[0], get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE,
+                 oproj_tp_enable(), cache_is_prepared,
+             )
+@@ -2673,6 +2674,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
+                     selection, actual_tokens, o_proj_input_shape[0],
+                 )
+                 output[...] = self.wo_b(latent)
++                # The borrowed receive view remains live through native wo_b.
++                # One fenced allocation can serve all selected target layers.
++                self.xmd_c4_replace_scratch.release()
+                 maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+                 return output_padded
+ 
+diff --git a/vllm_ascend/models/deepseek_v4/c4_chain_layers.py b/vllm_ascend/models/deepseek_v4/c4_chain_layers.py
+new file mode 100644
+index 0000000..062e05b
+--- /dev/null
++++ b/vllm_ascend/models/deepseek_v4/c4_chain_layers.py
+@@ -0,0 +1,37 @@
++"""Explicit target C4 layers for the opt-in grouped attention replacement."""
++from functools import lru_cache
++import os
++
++LAYERS_ENV = "XMD_C4_REPLACE_LAYERS"
++
++
++@lru_cache(maxsize=16)
++def parse_layers(value, ratios, target_count):
++    eligible = frozenset(i for i, ratio in enumerate(ratios[:target_count]) if ratio == 4)
++    if value == "all":
++        if not eligible:
++            raise ValueError("checkpoint defines no target C4 layers")
++        return eligible
++    try:
++        requested = tuple(int(x) for x in value.split(","))
++    except ValueError as exc:
++        raise ValueError(f"{LAYERS_ENV} must be an explicit comma-separated layer list or all") from exc
++    if len(requested) != len(set(requested)) or not set(requested) <= eligible:
++        raise ValueError(f"{LAYERS_ENV} contains duplicate or non-target-C4 layers")
++    return frozenset(requested)
++
++
++def configured_layers(hf_config):
++    return parse_layers(os.environ.get(LAYERS_ENV, "2"),
++                        tuple(hf_config.compress_ratios), hf_config.num_hidden_layers)
++
++
++def target_index(name):
++    parts = name.split(".")
++    if any(part in ("mtp", "draft", "speculator") for part in parts):
++        return None
++    try:
++        index = parts[parts.index("layers") + 1]
++    except (ValueError, IndexError):
++        return None
++    return int(index) if index.isdecimal() else None
+diff --git a/vllm_ascend/models/deepseek_v4/c4_chain_metadata.py b/vllm_ascend/models/deepseek_v4/c4_chain_metadata.py
+index e345a00..98a66e5 100644
+--- a/vllm_ascend/models/deepseek_v4/c4_chain_metadata.py
++++ b/vllm_ascend/models/deepseek_v4/c4_chain_metadata.py
+@@ -5,6 +5,8 @@ import os
+ 
+ import torch
+ 
++from vllm_ascend.models.deepseek_v4.c4_chain_layers import configured_layers, target_index
++
+ ENABLED = os.getenv("XMD_C4_LAYER2_REPLACE") == "1"
+ LIVE_BATCH = "xmd_c4_chain_live_batch"
+ _BATCH = "xmd_c4_chain_batch"
+@@ -112,6 +114,9 @@ def attach(builder, common, req, max_kv, full_graph_mode):
+             or getattr(hf, "use_index_cache", False) or getattr(hf, "vision_n_layers", 0)
+             or (hf.index_n_heads, hf.index_head_dim, hf.index_topk, hf.sliding_window) != (64, 128, 512, 128)):
+         return
++    selected = configured_layers(hf)
++    if not any(target_index(name) in selected for name in builder.layer_names):
++        return
+     batch = cache.get(_BATCH)
+     if _BATCH not in cache:
+         from vllm.distributed import get_tp_group
+diff --git a/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py b/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py
+index f46c1ba..6e48cbe 100644
+--- a/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py
++++ b/vllm_ascend/models/deepseek_v4/c4_layer2_replace.py
+@@ -18,10 +18,28 @@ class Selection:
+     swa: Any
+ 
+ 
+-def candidate(impl, name, common, layer_metadata, tokens, physical, eager, otp, prepared):
++@dataclass
++class Scratch:
++    send: torch.Tensor
++    recv: torch.Tensor
++    released: Any
++    stream: Any = None
++
++    def acquire(self):
++        current = torch.npu.current_stream()
++        if self.stream is not None and self.stream != current:
++            current.wait_event(self.released)
++
++    def release(self):
++        current = torch.npu.current_stream()
++        self.released.record(current)
++        self.stream = current
++
++
++def candidate(impl, common, layer_metadata, tokens, physical, eager, otp, prepared):
+     req = common.req_metadata
+     swa_req = layer_metadata.swa.req_metadata
+-    if (not ENABLED or os.environ.get("VLLM_ASCEND_ENABLE_FLASHCOMM1") != "1" or ".layers.2." not in name or impl.compress_ratio != 4 or tokens < 8192
++    if (not ENABLED or os.environ.get("VLLM_ASCEND_ENABLE_FLASHCOMM1") != "1" or impl.compress_ratio != 4 or tokens < 8192
+             or not common.num_prefills or not common.num_decodes or not eager or otp or prepared
+             or not impl.multistream_dsv4_dsa_overlap or impl.turboquant is not None
+             or getattr(impl, "enable_pcp_o_proj_weight_sharding", False)
+@@ -47,12 +65,12 @@ def candidate(impl, name, common, layer_metadata, tokens, physical, eager, otp,
+     if (weights is None or scratch is None or c4 is None or swa is None or qli is None
+             or c4.batch is not swa.batch or c4.batch is not qli.batch
+             or weights.group != c4.batch.group
+-            or not tokens <= physical <= scratch[1].shape[0] * scratch[1].shape[1]):
++            or not tokens <= physical <= scratch.recv.shape[0] * scratch.recv.shape[1]):
+         return None
+     return Selection(c4.batch, qli, c4, swa)
+ 
+ 
+-def reserve(impl, weights, max_rows):
++def reserve(weights, max_rows):
+     if os.environ.get("XMD_C4_LAYER2_CHAIN_SHADOW") == "1":
+         raise ValueError("C4 replacement and the differential shadow are separate execution modes")
+     for name in ("XMD_QLI_TP8_ROW_PRODUCTION", "XMD_QLI_TP8_ROW_PADDING", "XMD_QLI_TP8_ROW_VERIFY"):
+@@ -61,7 +79,7 @@ def reserve(impl, weights, max_rows):
+     # Seven physical padding rows cover the existing FC1 TP8 layout.
+     width = (max_rows + 7 + weights.group - 1) // weights.group
+     send = weights.o_weight.new_empty((weights.group, width, 1024))
+-    impl.xmd_c4_replace_scratch = send, torch.empty_like(send)
++    return Scratch(send, torch.empty_like(send), torch.npu.Event())
+ 
+ 
+ def project_q(impl, quant, pertoken, output_dtype):
+@@ -103,7 +121,9 @@ def latent(impl, attention, cos, sin, selection, rows, physical):
+         attention.view(n, weights.group, 4096), weights.o_weight, bias=None, scale=None,
+         perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2), batch_split_factor=1,
+     )
+-    send, recv = (x.view(-1, 1024) for x in impl.xmd_c4_replace_scratch)
++    scratch = impl.xmd_c4_replace_scratch
++    scratch.acquire()
++    send, recv = scratch.send.view(-1, 1024), scratch.recv.view(-1, 1024)
+     count = weights.group * stripe.width
+     packed = send[:count].view(weights.group, stripe.width, 1024)
+     packed[:, :n].copy_(local.transpose(0, 1))
+diff --git a/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py b/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py
+index ce0ce80..84d927a 100644
+--- a/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py
++++ b/vllm_ascend/models/deepseek_v4/c4_shadow_weights.py
+@@ -1,4 +1,4 @@
+-"""One-time checkpoint preparation for the opt-in layer-2 C4 shadow."""
++"""One-time checkpoint preparation for opt-in C4 grouped attention."""
+ from dataclasses import dataclass
+ import json
+ import os
+@@ -23,14 +23,15 @@ class C4ShadowWeights:
+     comm: object
+ 
+ 
+-def read_checkpoint(checkpoint, first, group):
++def read_checkpoint(checkpoint, first, group, *, layer=2, index=None):
+     """Read only the selected contiguous head-group span in checkpoint order."""
+     if group not in (2, 4, 8) or first < 0 or first % group or first + group > 8:
+-        raise ValueError("invalid layer-2 C4 checkpoint subgroup")
+-    index = json.loads((checkpoint / "quant_model_weights.safetensors.index.json").read_text())["weight_map"]
++        raise ValueError("invalid C4 checkpoint subgroup")
++    if index is None:
++        index = json.loads((checkpoint / "quant_model_weights.safetensors.index.json").read_text())["weight_map"]
+ 
+     def read(name, shape, dtype, width):
+-        key = "layers.2.attn." + name
++        key = f"layers.{layer}.attn.{name}"
+         with safe_open(checkpoint / index[key], framework="pt", device="cpu") as store:
+             tensor = store.get_slice(key)
+             if tuple(tensor.get_shape()) != shape:
+@@ -44,8 +45,8 @@ def read_checkpoint(checkpoint, first, group):
+     qs = read("wq_b.weight_scale", (32768, 1), torch.float32, _Q_PER_RANK).flatten().to(torch.bfloat16)
+     ow = read("wo_a.weight", (8192, 4096), torch.bfloat16, _O_PER_RANK)
+     sinks = read("attn_sink", (64,), torch.float32, _HEADS_PER_RANK)
+-    if not torch.isfinite(qs).all() or not torch.isfinite(sinks).all():
+-        raise ValueError("non-finite layer-2 C4 checkpoint scales or sinks")
++    if not torch.isfinite(qs).all() or not (qs > 0).all() or not torch.isfinite(sinks).all():
++        raise ValueError("non-finite C4 checkpoint scales or sinks")
+     return qw, qs, ow.view(group, _O_PER_RANK, _Q_PER_RANK), sinks
+ 
+ 
+@@ -71,7 +72,7 @@ def _validate_local_values(parts, slot, loaded):
+     ):
+         if not torch.equal(expected.contiguous().view(storage_type),
+                            actual.cpu().contiguous().view(storage_type)):
+-            raise ValueError(f"loaded layer-2 C4 {name} differs from this checkpoint/rank")
++            raise ValueError(f"loaded C4 {name} differs from this checkpoint/rank")
+ 
+ 
+ @torch.inference_mode()
+@@ -94,20 +95,42 @@ def prepare_layer2_shadow_weights(runner, group_value):
+     tp = get_tp_group()
+     if topology != (8, 1, 1, 1, 1) or dist.get_world_size() != 8 or list(tp.ranks) != list(range(8)):
+         raise ValueError("layer-2 C4 shadow requires contiguous single-node DP1 TP8 PP1 PCP1 DCP1")
+-    layers = [layer for layer in runner.model.modules()
+-              if isinstance(layer, DeepseekV4Attention) and layer.layer_idx == 2 and layer.compress_ratio == 4]
+-    if len(layers) != 1:
+-        raise ValueError("expected precisely one target C4 layer at model layer 2")
+-    layer = layers[0]
+-    impl = layer.dsa_attn.dsa_attn.impl
+-    if getattr(impl, "xmd_c4_shadow_weights", None) is not None:
+-        raise RuntimeError("layer-2 C4 shadow weights already prepared")
+-    qw, qs, ow, sinks = layer.wq_b.weight, layer.wq_b.weight_scale, layer.wo_a.weight, layer.attn_sink
+-    _validate_loaded(qw, qs, ow, sinks)
+-    q_format = torch_npu.get_npu_format(qw)
+-    if (q_format not in (_ND, _NZ) or torch_npu.get_npu_format(ow) != _ND
+-            or qw.device.type != "npu" or layer.wq_b.bias is not None or layer.wo_a.bias is not None):
+-        raise ValueError("layer-2 C4 shadow requires stock INT8 ND/NZ Q and unquantized BF16 ND O")
++    from vllm_ascend.models.deepseek_v4.c4_chain_layers import configured_layers, target_index
++
++    replacing = os.environ.get("XMD_C4_LAYER2_REPLACE") == "1"
++    if getattr(runner, "_xmd_c4_weights_ready", False):
++        raise RuntimeError("C4 group already initialized for this target model")
++    hf = cfg.model_config.hf_config
++    requested = configured_layers(hf) if replacing else frozenset({2})
++    checkpoint = Path(cfg.model_config.model)
++    on_disk = json.loads((checkpoint / "config.json").read_text())
++    if any(layer >= on_disk["num_hidden_layers"] or on_disk["compress_ratios"][layer] != 4
++           for layer in requested):
++        raise ValueError("requested C4 layers do not match the checkpoint target config")
++    layers = {}
++    for layer in runner.model.modules():
++        if not isinstance(layer, DeepseekV4Attention):
++            continue
++        idx = target_index(layer.dsa_attn.prefix)
++        if idx not in requested:
++            continue
++        if idx != layer.layer_idx or layer.compress_ratio != 4 or idx in layers:
++            raise ValueError(f"invalid or duplicate target C4 layer {idx}")
++        impl = layer.dsa_attn.dsa_attn.impl
++        if (layer.indexer is None or layer.compressor is None or layer.indexer.use_index_cache
++                or layer.indexer.skip_topk or getattr(impl, "xmd_c4_shadow_weights", None) is not None):
++            raise ValueError(f"C4 layer {idx} needs its own fresh indexer and compressor")
++        layers[idx] = layer
++    if set(layers) != requested:
++        raise ValueError(f"missing target C4 layers: {sorted(requested - layers.keys())}")
++    components = [
++        (layer.indexer, layer.indexer.k_cache, layer.indexer.compressor.state_cache,
++         layer.compressor, layer.compressor.state_cache, layer.dsa_attn.swa_cache_layer,
++         layer.wq_b, layer.wo_a, layer.attn_sink)
++        for layer in layers.values()
++    ]
++    if any(len({id(component) for component in role}) != len(layers) for role in zip(*components)):
++        raise ValueError("C4 target layers unexpectedly share layer-specific cache modules or weights")
+ 
+     rank = tp.rank_in_group
+     first = rank // group * group
+@@ -119,7 +142,37 @@ def prepare_layer2_shadow_weights(runner, group_value):
+             if begin == first:
+                 comm = subgroup
+ 
+-    parts = read_checkpoint(Path(cfg.model_config.model), first, group)
++    index = json.loads((checkpoint / "quant_model_weights.safetensors.index.json").read_text())["weight_map"]
++    scratch = None
++    weight_bytes = 0
++    for idx, layer in sorted(layers.items()):
++        weights = _prepare_layer(layer, checkpoint, index, idx, rank, first, group, comm, torch_npu)
++        impl = layer.dsa_attn.dsa_attn.impl
++        if replacing:
++            from vllm_ascend.models.deepseek_v4.c4_layer2_replace import reserve
++
++            if scratch is None:
++                scratch = reserve(weights, cfg.scheduler_config.max_num_batched_tokens)
++            impl.xmd_c4_replace_scratch = scratch
++        impl.xmd_c4_shadow_weights = weights
++        weight_bytes += sum(x.numel() * x.element_size() for x in (
++            weights.q_weight, weights.q_scale, weights.o_weight, weights.sinks
++        ))
++    scratch_bytes = sum(x.numel() * x.element_size() for x in (scratch.send, scratch.recv)) if scratch is not None else 0
++    torch.npu.synchronize(weights.q_weight.device)
++    runner._xmd_c4_weights_ready = True
++    init_logger(__name__).info("C4 grouped weights ready layers=%s group=%d rank=%d weights_bytes=%d scratch_bytes=%d",
++                               sorted(requested), group, rank, weight_bytes, scratch_bytes)
++
++
++def _prepare_layer(layer, checkpoint, index, idx, rank, first, group, comm, torch_npu):
++    qw, qs, ow, sinks = layer.wq_b.weight, layer.wq_b.weight_scale, layer.wo_a.weight, layer.attn_sink
++    _validate_loaded(qw, qs, ow, sinks)
++    q_format = torch_npu.get_npu_format(qw)
++    if (q_format not in (_ND, _NZ) or torch_npu.get_npu_format(ow) != _ND
++            or qw.device.type != "npu" or layer.wq_b.bias is not None or layer.wo_a.bias is not None):
++        raise ValueError(f"C4 layer {idx} requires stock INT8 ND/NZ Q and unquantized BF16 ND O")
++    parts = read_checkpoint(checkpoint, first, group, layer=idx, index=index)
+     q_nd = torch_npu.npu_format_cast(qw, _ND) if q_format == _NZ else qw
+     _validate_local_values(parts, rank - first, (q_nd, qs, ow, sinks))
+     raw_q, raw_scale, raw_o, raw_sinks = parts
+@@ -130,16 +183,5 @@ def prepare_layer2_shadow_weights(runner, group_value):
+     o_weight = raw_o.transpose(1, 2).contiguous().to(qw.device)
+     group_sinks = raw_sinks.to(qw.device)
+     if torch_npu.get_npu_format(q_weight) != q_format or torch_npu.get_npu_format(o_weight) != _ND:
+-        raise RuntimeError("layer-2 C4 shadow conversion did not preserve the native formats")
+-    weights = C4ShadowWeights(group, first, q_weight, q_scale, o_weight, group_sinks, comm)
+-    bytes_reserved = sum(x.numel() * x.element_size()
+-                         for x in (q_weight, q_scale, o_weight, group_sinks))
+-    # Startup-only synchronization. Persistent allocations are visible to KV profiling.
+-    if os.environ.get("XMD_C4_LAYER2_REPLACE") == "1":
+-        from vllm_ascend.models.deepseek_v4.c4_layer2_replace import reserve
+-
+-        reserve(impl, weights, cfg.scheduler_config.max_num_batched_tokens)
+-    torch.npu.synchronize(qw.device)
+-    impl.xmd_c4_shadow_weights = weights
+-    init_logger(__name__).info("C4 layer-2 shadow weights ready group=%d rank=%d bytes=%d",
+-                               group, rank, bytes_reserved)
++        raise RuntimeError(f"C4 layer {idx} grouped conversion did not preserve native formats")
++    return C4ShadowWeights(group, first, q_weight, q_scale, o_weight, group_sinks, comm)
