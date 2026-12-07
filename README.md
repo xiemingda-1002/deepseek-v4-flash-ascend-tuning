@@ -47,7 +47,3 @@ python3 tools/compare_runs.py results.csv
 ## 相关代码
 
 - [Ascend 910B 启动和验证工具](https://github.com/xiemingda-1002/deepseek-v4-flash-ascend-deploy)
-- [vllm-plugin-FL 个人仓](https://github.com/xiemingda-1002/vllm-plugin-FL)
-- [vllm-ascend 个人仓](https://github.com/xiemingda-1002/vllm-ascend)
-- [MiniMax-M3 BF16 Ascend 分支](https://github.com/xiemingda-1002/vllm-plugin-FL/tree/feature/ascend-minimax-bf16-refresh)
-- [Qwen3.6 MTP Ascend 分支](https://github.com/xiemingda-1002/vllm-plugin-FL/tree/feature/ascend-qwen36-mtp)
