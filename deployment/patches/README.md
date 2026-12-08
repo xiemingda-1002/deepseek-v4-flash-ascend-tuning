@@ -1,5 +1,7 @@
 # DSV4 源码和补丁索引
 
+[仓库首页](../../README.md) · [部署与验证](../README.md) · [四档参数和实测](../../experiment-record.md)
+
 | 范围 | 公开源码 | 验证状态 |
 | --- | --- | --- |
 | [冷 32K](nightly-delivery/cold32/) | vLLM 调度器尾块合并，vLLM-Ascend C4 分行、元数据、Arena 对齐和 stash alias | 交付配置，最好 333.4346 tok/s |

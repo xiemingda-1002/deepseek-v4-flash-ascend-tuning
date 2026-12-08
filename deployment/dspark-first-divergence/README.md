@@ -1,5 +1,7 @@
 # 热32 DSpark 首分歧诊断
 
+[部署与验证](../README.md) · [性能数据与复算](../../analysis/README.md)
+
 这套独立工具用固定 R3 的真实 FULL Q88/Q96 回放与原生贪心 verifier 观察两轮首个可比决策。它只记录已消费的 draft 以及 stock 实际返回的 target winner。适用于非计分诊断。
 
 - 真实 FULL 回放返回后只加宿主批次标记。仅 DP1、TP8、PP1、DCP1、无 PCP、未启用 batch-sharded sampling 的 rank0 取证。每请求实际调度 8 行、7 个 draft，所有行均为 Decode，无请求或 token padding。前缀必须匹配整批稳定请求 ID。
